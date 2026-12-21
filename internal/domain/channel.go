@@ -32,3 +32,23 @@ func ParseChannel(s string) (Channel, error) {
 	}
 	return c, nil
 }
+
+// fallbackChain is the order in which channels are tried.
+var fallbackChain = []Channel{ChannelSMS, ChannelWhatsApp, ChannelEmail}
+
+// FallbackOrder returns the channels to try for an OTP whose preferred
+// channel is preferred: the preferred one first, then the next ones in the
+// chain sms -> whatsapp -> email, wrapping around so each is tried once.
+func FallbackOrder(preferred Channel) []Channel {
+	start := 0
+	for i, c := range fallbackChain {
+		if c == preferred {
+			start = i
+		}
+	}
+	order := make([]Channel, 0, len(fallbackChain))
+	for i := range fallbackChain {
+		order = append(order, fallbackChain[(start+i)%len(fallbackChain)])
+	}
+	return order
+}

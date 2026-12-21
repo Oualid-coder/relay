@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"time"
 )
 
 // Config is the configuration shared by the binaries.
@@ -21,40 +22,83 @@ type Config struct {
 	HTTPAddr       string
 	WorkerHTTPAddr string
 	LogLevel       slog.Level
+	// ShutdownGrace is how long in-flight work may take after a stop signal.
+	ShutdownGrace time.Duration
+
+	// Delivery resilience (worker).
+	SendMaxAttempts         int
+	SendBackoffBase         time.Duration
+	SendBackoffMax          time.Duration
+	SendTimeout             time.Duration
+	BreakerFailureThreshold int
+	BreakerCooldown         time.Duration
+
+	// Rate limits (API): token buckets per client id and per phone number.
+	ClientRateBurst     int
+	ClientRatePerSecond float64
+	PhoneRateBurst      int
+	PhoneRatePerSecond  float64
 }
 
 const minHashKeyBytes = 32
 
 // Load reads the configuration using getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
-	get := func(name, fallback string) string {
-		if v := getenv(name); v != "" {
-			return v
-		}
-		return fallback
-	}
+	l := loader{getenv: getenv}
 	cfg := Config{
-		Table:          get("DYNAMODB_TABLE", "relay"),
-		QueueName:      get("SQS_QUEUE_NAME", "relay-deliveries"),
-		GRPCAddr:       get("GRPC_ADDR", ":9090"),
-		HTTPAddr:       get("HTTP_ADDR", ":8080"),
-		WorkerHTTPAddr: get("WORKER_HTTP_ADDR", ":8081"),
-	}
+		Table:          l.str("DYNAMODB_TABLE", "relay"),
+		QueueName:      l.str("SQS_QUEUE_NAME", "relay-deliveries"),
+		BootstrapLocal: l.boolean("BOOTSTRAP_LOCAL", false),
+		GRPCAddr:       l.str("GRPC_ADDR", ":9090"),
+		HTTPAddr:       l.str("HTTP_ADDR", ":8080"),
+		WorkerHTTPAddr: l.str("WORKER_HTTP_ADDR", ":8081"),
+		ShutdownGrace:  l.duration("SHUTDOWN_GRACE", 10*time.Second),
 
-	var err error
-	if cfg.BootstrapLocal, err = strconv.ParseBool(get("BOOTSTRAP_LOCAL", "false")); err != nil {
-		return Config{}, fmt.Errorf("BOOTSTRAP_LOCAL: %w", err)
+		SendMaxAttempts:         l.integer("SEND_MAX_ATTEMPTS", 3),
+		SendBackoffBase:         l.duration("SEND_BACKOFF_BASE", 100*time.Millisecond),
+		SendBackoffMax:          l.duration("SEND_BACKOFF_MAX", 2*time.Second),
+		SendTimeout:             l.duration("SEND_TIMEOUT", 2*time.Second),
+		BreakerFailureThreshold: l.integer("BREAKER_FAILURE_THRESHOLD", 5),
+		BreakerCooldown:         l.duration("BREAKER_COOLDOWN", 10*time.Second),
+
+		ClientRateBurst:     l.integer("RATE_LIMIT_CLIENT_BURST", 60),
+		ClientRatePerSecond: l.float("RATE_LIMIT_CLIENT_PER_SECOND", 5),
+		PhoneRateBurst:      l.integer("RATE_LIMIT_PHONE_BURST", 3),
+		PhoneRatePerSecond:  l.float("RATE_LIMIT_PHONE_PER_SECOND", 0.05),
 	}
-	if err := cfg.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
-		return Config{}, fmt.Errorf("LOG_LEVEL: %w", err)
+	if err := cfg.LogLevel.UnmarshalText([]byte(l.str("LOG_LEVEL", "info"))); err != nil {
+		l.fail("LOG_LEVEL", err)
 	}
 	if raw := getenv("OTP_HASH_KEY"); raw != "" {
-		if cfg.HashKey, err = hex.DecodeString(raw); err != nil {
-			return Config{}, errors.New("OTP_HASH_KEY must be hex encoded")
+		key, err := hex.DecodeString(raw)
+		switch {
+		case err != nil:
+			l.fail("OTP_HASH_KEY", errors.New("must be hex encoded"))
+		case len(key) < minHashKeyBytes:
+			l.fail("OTP_HASH_KEY", fmt.Errorf("must be at least %d bytes", minHashKeyBytes))
 		}
-		if len(cfg.HashKey) < minHashKeyBytes {
-			return Config{}, fmt.Errorf("OTP_HASH_KEY must be at least %d bytes", minHashKeyBytes)
+		cfg.HashKey = key
+	}
+
+	for name, positive := range map[string]bool{
+		"SEND_MAX_ATTEMPTS":            cfg.SendMaxAttempts >= 1,
+		"SEND_BACKOFF_BASE":            cfg.SendBackoffBase > 0,
+		"SEND_BACKOFF_MAX":             cfg.SendBackoffMax >= cfg.SendBackoffBase,
+		"SEND_TIMEOUT":                 cfg.SendTimeout > 0,
+		"BREAKER_FAILURE_THRESHOLD":    cfg.BreakerFailureThreshold >= 1,
+		"BREAKER_COOLDOWN":             cfg.BreakerCooldown > 0,
+		"SHUTDOWN_GRACE":               cfg.ShutdownGrace > 0,
+		"RATE_LIMIT_CLIENT_BURST":      cfg.ClientRateBurst >= 1,
+		"RATE_LIMIT_CLIENT_PER_SECOND": cfg.ClientRatePerSecond > 0,
+		"RATE_LIMIT_PHONE_BURST":       cfg.PhoneRateBurst >= 1,
+		"RATE_LIMIT_PHONE_PER_SECOND":  cfg.PhoneRatePerSecond > 0,
+	} {
+		if !positive {
+			l.fail(name, errors.New("out of range"))
 		}
+	}
+	if l.err != nil {
+		return Config{}, l.err
 	}
 	return cfg, nil
 }
@@ -70,4 +114,71 @@ func (c Config) RequireHashKey() error {
 // NewLogger returns the structured JSON logger of a service.
 func NewLogger(service string, level slog.Level) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})).With("service", service)
+}
+
+// loader reads typed variables and remembers the first error.
+type loader struct {
+	getenv func(string) string
+	err    error
+}
+
+func (l *loader) fail(name string, err error) {
+	if l.err == nil {
+		l.err = fmt.Errorf("%s: %w", name, err)
+	}
+}
+
+func (l *loader) str(name, fallback string) string {
+	if v := l.getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func (l *loader) boolean(name string, fallback bool) bool {
+	v := l.getenv(name)
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		l.fail(name, err)
+	}
+	return b
+}
+
+func (l *loader) integer(name string, fallback int) int {
+	v := l.getenv(name)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		l.fail(name, err)
+	}
+	return n
+}
+
+func (l *loader) float(name string, fallback float64) float64 {
+	v := l.getenv(name)
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		l.fail(name, err)
+	}
+	return f
+}
+
+func (l *loader) duration(name string, fallback time.Duration) time.Duration {
+	v := l.getenv(name)
+	if v == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		l.fail(name, err)
+	}
+	return d
 }

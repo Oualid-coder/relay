@@ -25,6 +25,7 @@ type VerifyOTP struct {
 	Store   OTPStore
 	Clock   Clock
 	HashKey []byte
+	Metrics Metrics
 	Log     *slog.Logger
 }
 
@@ -35,6 +36,7 @@ func (uc *VerifyOTP) Execute(ctx context.Context, requestID, code string) (Verif
 	if err != nil {
 		return "", err
 	}
+	uc.Metrics.Verified(result)
 	uc.Log.InfoContext(ctx, "otp verification", "request_id", requestID, "result", string(result))
 	return result, nil
 }

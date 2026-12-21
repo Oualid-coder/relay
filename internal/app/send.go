@@ -24,6 +24,7 @@ type SendOTP struct {
 	Codes   CodeGenerator
 	IDs     IDGenerator
 	HashKey []byte
+	Metrics Metrics
 	Log     *slog.Logger
 }
 
@@ -60,6 +61,7 @@ func (uc *SendOTP) Execute(ctx context.Context, in SendOTPInput) (string, error)
 		return "", fmt.Errorf("queue delivery: %w", err)
 	}
 
+	uc.Metrics.OTPRequested(in.Channel)
 	uc.Log.InfoContext(ctx, "otp queued",
 		"request_id", requestID,
 		"client_id", in.ClientID,

@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 func env(m map[string]string) func(string) string {
@@ -22,6 +23,14 @@ func TestLoadDefaults(t *testing.T) {
 	if err := cfg.RequireHashKey(); err == nil {
 		t.Error("missing hash key must be reported")
 	}
+	if cfg.SendMaxAttempts != 3 || cfg.SendBackoffBase != 100*time.Millisecond || cfg.SendBackoffMax != 2*time.Second ||
+		cfg.SendTimeout != 2*time.Second || cfg.BreakerFailureThreshold != 5 || cfg.BreakerCooldown != 10*time.Second ||
+		cfg.ShutdownGrace != 10*time.Second {
+		t.Errorf("resilience defaults = %+v", cfg)
+	}
+	if cfg.ClientRateBurst != 60 || cfg.ClientRatePerSecond != 5 || cfg.PhoneRateBurst != 3 || cfg.PhoneRatePerSecond != 0.05 {
+		t.Errorf("rate limit defaults = %+v", cfg)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -31,6 +40,11 @@ func TestLoadOverrides(t *testing.T) {
 		"BOOTSTRAP_LOCAL": "true",
 		"LOG_LEVEL":       "debug",
 		"OTP_HASH_KEY":    strings.Repeat("ab", 32),
+
+		"SEND_MAX_ATTEMPTS":           "5",
+		"SEND_BACKOFF_BASE":           "10ms",
+		"BREAKER_COOLDOWN":            "3s",
+		"RATE_LIMIT_PHONE_PER_SECOND": "0.5",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +55,9 @@ func TestLoadOverrides(t *testing.T) {
 	if err := cfg.RequireHashKey(); err != nil {
 		t.Error(err)
 	}
+	if cfg.SendMaxAttempts != 5 || cfg.SendBackoffBase != 10*time.Millisecond || cfg.BreakerCooldown != 3*time.Second || cfg.PhoneRatePerSecond != 0.5 {
+		t.Errorf("cfg = %+v", cfg)
+	}
 }
 
 func TestLoadRejectsBadValues(t *testing.T) {
@@ -49,6 +66,14 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		{"OTP_HASH_KEY": "abcd"}, // too short
 		{"BOOTSTRAP_LOCAL": "maybe"},
 		{"LOG_LEVEL": "loud"},
+		{"SEND_MAX_ATTEMPTS": "0"},
+		{"SEND_MAX_ATTEMPTS": "three"},
+		{"SEND_BACKOFF_BASE": "5s", "SEND_BACKOFF_MAX": "1s"},
+		{"SEND_TIMEOUT": "soon"},
+		{"BREAKER_COOLDOWN": "0s"},
+		{"RATE_LIMIT_CLIENT_BURST": "0"},
+		{"RATE_LIMIT_PHONE_PER_SECOND": "-1"},
+		{"SHUTDOWN_GRACE": "0s"},
 	}
 	for _, m := range bad {
 		if _, err := Load(env(m)); err == nil {

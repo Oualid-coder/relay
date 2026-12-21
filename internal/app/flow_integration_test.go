@@ -20,6 +20,7 @@ import (
 	"relay/internal/app"
 	"relay/internal/app/apptest"
 	"relay/internal/domain"
+	"relay/internal/resilience"
 )
 
 // TestFullFlowAgainstEmulators wires the use cases to the real DynamoDB and
@@ -62,9 +63,25 @@ func TestFullFlowAgainstEmulators(t *testing.T) {
 	key := []byte("integration-test-key")
 	sender := &apptest.Sender{Ch: domain.ChannelSMS}
 
-	send := &app.SendOTP{Store: store, Queue: queue, Clock: system.Clock{}, Codes: system.CodeGenerator{}, IDs: system.IDGenerator{}, HashKey: key, Log: log}
-	verify := &app.VerifyOTP{Store: store, Clock: system.Clock{}, HashKey: key, Log: log}
-	deliver := &app.DeliverOTP{Store: store, Senders: map[domain.Channel]app.ChannelSender{domain.ChannelSMS: sender}, Clock: system.Clock{}, Log: log}
+	metrics := app.NopMetrics{}
+	clock := system.Clock{}
+	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: system.CodeGenerator{}, IDs: system.IDGenerator{}, HashKey: key, Metrics: metrics, Log: log}
+	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Metrics: metrics, Log: log}
+	deliver := &app.DeliverOTP{
+		Store: store,
+		Dispatcher: &app.Dispatcher{
+			Routes:      app.NewRoutes([]app.ChannelSender{sender}, resilience.BreakerConfig{FailureThreshold: 5, Cooldown: time.Second}, metrics, log),
+			MaxAttempts: 3,
+			Backoff:     resilience.Backoff{Base: 10 * time.Millisecond, Max: 100 * time.Millisecond},
+			SendTimeout: time.Second,
+			Clock:       clock,
+			Metrics:     metrics,
+			Log:         log,
+		},
+		Clock:   clock,
+		Metrics: metrics,
+		Log:     log,
+	}
 
 	requestID, err := send.Execute(ctx, app.SendOTPInput{Phone: "+14155550100", Channel: domain.ChannelSMS, ClientID: "client-a"})
 	if err != nil {

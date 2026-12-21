@@ -22,8 +22,8 @@ func newTestServer() (*Server, *apptest.Store, *apptest.Queue, *apptest.Clock) {
 	store, queue := apptest.NewStore(), &apptest.Queue{}
 	clock := &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	key := []byte("unit-test-key")
-	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: apptest.Codes{Code: "123456"}, IDs: &apptest.IDs{}, HashKey: key, Log: log}
-	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Log: log}
+	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: apptest.Codes{Code: "123456"}, IDs: &apptest.IDs{}, HashKey: key, Metrics: app.NopMetrics{}, Log: log}
+	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Metrics: app.NopMetrics{}, Log: log}
 	return NewServer(send, verify, log), store, queue, clock
 }
 

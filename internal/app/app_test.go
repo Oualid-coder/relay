@@ -12,6 +12,7 @@ import (
 	"relay/internal/app"
 	"relay/internal/app/apptest"
 	"relay/internal/domain"
+	"relay/internal/resilience"
 )
 
 const (
@@ -22,31 +23,47 @@ const (
 var hashKey = []byte("unit-test-key")
 
 type fixture struct {
-	store  *apptest.Store
-	queue  *apptest.Queue
-	clock  *apptest.Clock
-	sms    *apptest.Sender
-	send   *app.SendOTP
-	verify *app.VerifyOTP
-	worker *app.DeliverOTP
+	store    *apptest.Store
+	queue    *apptest.Queue
+	clock    *apptest.Clock
+	metrics  *apptest.Metrics
+	sms      *apptest.Sender
+	whatsapp *apptest.Sender
+	email    *apptest.Sender
+	dispatch *app.Dispatcher
+	send     *app.SendOTP
+	verify   *app.VerifyOTP
+	worker   *app.DeliverOTP
 }
 
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
 func newFixture() *fixture {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &fixture{
-		store: apptest.NewStore(),
-		queue: &apptest.Queue{},
-		clock: &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)},
-		sms:   &apptest.Sender{Ch: domain.ChannelSMS},
+		store:    apptest.NewStore(),
+		queue:    &apptest.Queue{},
+		clock:    &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)},
+		metrics:  &apptest.Metrics{},
+		sms:      &apptest.Sender{Ch: domain.ChannelSMS},
+		whatsapp: &apptest.Sender{Ch: domain.ChannelWhatsApp},
+		email:    &apptest.Sender{Ch: domain.ChannelEmail},
 	}
-	f.send = &app.SendOTP{Store: f.store, Queue: f.queue, Clock: f.clock, Codes: apptest.Codes{Code: code}, IDs: &apptest.IDs{}, HashKey: hashKey, Log: log}
-	f.verify = &app.VerifyOTP{Store: f.store, Clock: f.clock, HashKey: hashKey, Log: log}
-	f.worker = &app.DeliverOTP{
-		Store:   f.store,
-		Senders: map[domain.Channel]app.ChannelSender{domain.ChannelSMS: f.sms},
-		Clock:   f.clock,
-		Log:     log,
+	f.dispatch = &app.Dispatcher{
+		Routes: app.NewRoutes(
+			[]app.ChannelSender{f.sms, f.whatsapp, f.email},
+			resilience.BreakerConfig{FailureThreshold: 5, Cooldown: 10 * time.Second, Now: f.clock.Now},
+			f.metrics, quiet),
+		MaxAttempts: 3,
+		Backoff:     resilience.Backoff{Base: 100 * time.Millisecond, Max: time.Second},
+		SendTimeout: time.Second,
+		Sleep:       func(context.Context, time.Duration) error { return nil },
+		Clock:       f.clock,
+		Metrics:     f.metrics,
+		Log:         quiet,
 	}
+	f.send = &app.SendOTP{Store: f.store, Queue: f.queue, Clock: f.clock, Codes: apptest.Codes{Code: code}, IDs: &apptest.IDs{}, HashKey: hashKey, Metrics: f.metrics, Log: quiet}
+	f.verify = &app.VerifyOTP{Store: f.store, Clock: f.clock, HashKey: hashKey, Metrics: f.metrics, Log: quiet}
+	f.worker = &app.DeliverOTP{Store: f.store, Dispatcher: f.dispatch, Clock: f.clock, Metrics: f.metrics, Log: quiet}
 	return f
 }
 
@@ -290,24 +307,30 @@ func TestDeliverFailureKeepsMessageAndAllowsRetry(t *testing.T) {
 	id := f.mustSend(t)
 	msg := f.queue.Published[0]
 
-	f.sms.Err = errors.New("provider down")
-	if err := f.worker.Handle(context.Background(), msg); err == nil {
-		t.Fatal("want error so the message is not acknowledged")
+	down := errors.New("provider down")
+	f.sms.Err, f.whatsapp.Err, f.email.Err = down, down, down
+	if err := f.worker.Handle(context.Background(), msg); !errors.Is(err, app.ErrAllChannelsFailed) {
+		t.Fatalf("err = %v, want ErrAllChannelsFailed so the message is not acknowledged", err)
 	}
 	otp, _ := f.store.Get(context.Background(), id)
 	if otp.DeliveryStatus != domain.DeliveryQueued {
 		t.Errorf("status after failure = %s, want queued", otp.DeliveryStatus)
 	}
 
-	f.sms.Err = nil
+	// 3 tries on each of the 3 providers, all recorded.
+	if len(f.store.Attempts) != 9 || f.metrics.Count("delivery_failed") != 1 {
+		t.Errorf("attempts = %d, delivery_failed = %d", len(f.store.Attempts), f.metrics.Count("delivery_failed"))
+	}
+
+	f.sms.Err, f.whatsapp.Err, f.email.Err = nil, nil, nil
 	if err := f.worker.Handle(context.Background(), msg); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sms.Sent) != 1 {
 		t.Fatalf("codes sent = %d, want 1", len(f.sms.Sent))
 	}
-	if len(f.store.Attempts) != 2 || f.store.Attempts[0].Success || !f.store.Attempts[1].Success {
-		t.Errorf("attempts = %+v", f.store.Attempts)
+	if last := f.store.Attempts[len(f.store.Attempts)-1]; !last.Success {
+		t.Errorf("last attempt = %+v, want a success", last)
 	}
 }
 

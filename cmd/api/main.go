@@ -78,6 +78,7 @@ func run() error {
 
 	store := dynamodb.NewStore(ddb, cfg.Table)
 	clock := system.Clock{}
+	var metrics app.Metrics = app.NopMetrics{}
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
 			Store:   store,
@@ -86,9 +87,10 @@ func run() error {
 			Codes:   system.CodeGenerator{},
 			IDs:     system.IDGenerator{},
 			HashKey: cfg.HashKey,
+			Metrics: metrics,
 			Log:     log,
 		},
-		&app.VerifyOTP{Store: store, Clock: clock, HashKey: cfg.HashKey, Log: log},
+		&app.VerifyOTP{Store: store, Clock: clock, HashKey: cfg.HashKey, Metrics: metrics, Log: log},
 		log,
 	)
 

@@ -178,7 +178,8 @@ func TestBreakerCancelFreesTheProbe(t *testing.T) {
 	}
 }
 
-func TestBreakerIsSafeForConcurrentUse(t *testing.T) {
+func TestBreakerIsSafeForConcurrentUse(_ *testing.T) {
+	// Meaningful under the race detector.
 	b := NewBreaker(BreakerConfig{FailureThreshold: 5, Cooldown: time.Millisecond})
 	var wg sync.WaitGroup
 	for i := range 50 {

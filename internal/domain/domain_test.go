@@ -131,3 +131,17 @@ func TestCheckVerifiable(t *testing.T) {
 		t.Errorf("last attempt must be allowed: %v", err)
 	}
 }
+
+func TestFallbackOrder(t *testing.T) {
+	cases := map[Channel][]Channel{
+		ChannelSMS:      {ChannelSMS, ChannelWhatsApp, ChannelEmail},
+		ChannelWhatsApp: {ChannelWhatsApp, ChannelEmail, ChannelSMS},
+		ChannelEmail:    {ChannelEmail, ChannelSMS, ChannelWhatsApp},
+	}
+	for preferred, want := range cases {
+		got := FallbackOrder(preferred)
+		if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+			t.Errorf("FallbackOrder(%s) = %v, want %v", preferred, got, want)
+		}
+	}
+}

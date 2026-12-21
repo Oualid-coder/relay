@@ -22,6 +22,7 @@ import (
 	"relay/internal/adapters/system"
 	"relay/internal/app"
 	"relay/internal/config"
+	"relay/internal/resilience"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -64,10 +65,33 @@ func run() error {
 		return err
 	}
 
+	fakes, err := fakesender.NewSet(os.Getenv, log)
+	if err != nil {
+		return err
+	}
+	senders := make([]app.ChannelSender, 0, len(fakes))
+	for _, sender := range fakes {
+		senders = append(senders, sender)
+	}
+
+	var metrics app.Metrics = app.NopMetrics{}
+	clock := system.Clock{}
 	deliver := &app.DeliverOTP{
-		Store:   dynamodb.NewStore(ddb, cfg.Table),
-		Senders: fakesender.All(log),
-		Clock:   system.Clock{},
+		Store: dynamodb.NewStore(ddb, cfg.Table),
+		Dispatcher: &app.Dispatcher{
+			Routes: app.NewRoutes(senders, resilience.BreakerConfig{
+				FailureThreshold: cfg.BreakerFailureThreshold,
+				Cooldown:         cfg.BreakerCooldown,
+			}, metrics, log),
+			MaxAttempts: cfg.SendMaxAttempts,
+			Backoff:     resilience.Backoff{Base: cfg.SendBackoffBase, Max: cfg.SendBackoffMax},
+			SendTimeout: cfg.SendTimeout,
+			Clock:       clock,
+			Metrics:     metrics,
+			Log:         log,
+		},
+		Clock:   clock,
+		Metrics: metrics,
 		Log:     log,
 	}
 	queue := sqs.NewQueue(sqsClient, queueURL, log)
@@ -76,6 +100,8 @@ func run() error {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	// Fault injection for the fake providers (see fakesender.AdminHandler).
+	mux.Handle("/admin/", http.StripPrefix("/admin", fakes.AdminHandler()))
 	httpServer := &http.Server{Addr: cfg.WorkerHTTPAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	errc := make(chan error, 2)

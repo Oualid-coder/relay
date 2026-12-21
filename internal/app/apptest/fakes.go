@@ -9,6 +9,7 @@ import (
 
 	"relay/internal/app"
 	"relay/internal/domain"
+	"relay/internal/resilience"
 )
 
 // Store is an in-memory app.OTPStore.
@@ -194,7 +195,13 @@ type Sender struct {
 	mu   sync.Mutex
 	Ch   domain.Channel
 	Sent []app.OutboundMessage
-	Err  error
+	// Calls counts every call, failed or not.
+	Calls int
+	// Script, when not empty, gives the result of the next calls in order
+	// (nil = success). Once exhausted, Err applies.
+	Script []error
+	// Err, when set, is returned by every unscripted call.
+	Err error
 }
 
 // Channel implements app.ChannelSender.
@@ -207,12 +214,83 @@ func (s *Sender) Provider() string { return "fake-" + string(s.Ch) }
 func (s *Sender) Send(_ context.Context, msg app.OutboundMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.Err != nil {
-		return s.Err
+	s.Calls++
+	err := s.Err
+	if len(s.Script) > 0 {
+		err, s.Script = s.Script[0], s.Script[1:]
+	}
+	if err != nil {
+		return err
 	}
 	s.Sent = append(s.Sent, msg)
 	return nil
 }
+
+// SentCount returns how many messages were delivered.
+func (s *Sender) SentCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.Sent)
+}
+
+// Metrics is an app.Metrics that counts events by name, e.g.
+// "retry:fake-sms" or "fallback:sms>whatsapp".
+type Metrics struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (m *Metrics) inc(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts == nil {
+		m.counts = map[string]int{}
+	}
+	m.counts[key]++
+}
+
+// Count returns how many times the event key was reported.
+func (m *Metrics) Count(key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[key]
+}
+
+// OTPRequested implements app.Metrics.
+func (m *Metrics) OTPRequested(c domain.Channel) { m.inc("requested:" + string(c)) }
+
+// RateLimited implements app.Metrics.
+func (m *Metrics) RateLimited(scope string) { m.inc("rate_limited:" + scope) }
+
+// Verified implements app.Metrics.
+func (m *Metrics) Verified(r app.VerifyResult) { m.inc("verified:" + string(r)) }
+
+// SendAttempt implements app.Metrics.
+func (m *Metrics) SendAttempt(provider, outcome string, _ time.Duration) {
+	m.inc("attempt:" + provider + ":" + outcome)
+}
+
+// Retry implements app.Metrics.
+func (m *Metrics) Retry(provider string) { m.inc("retry:" + provider) }
+
+// Fallback implements app.Metrics.
+func (m *Metrics) Fallback(from, to domain.Channel) {
+	m.inc("fallback:" + string(from) + ">" + string(to))
+}
+
+// BreakerRejected implements app.Metrics.
+func (m *Metrics) BreakerRejected(provider string) { m.inc("breaker_rejected:" + provider) }
+
+// BreakerState implements app.Metrics.
+func (m *Metrics) BreakerState(provider string, state resilience.State) {
+	m.inc("breaker:" + provider + ":" + state.String())
+}
+
+// Delivered implements app.Metrics.
+func (m *Metrics) Delivered(c domain.Channel) { m.inc("delivered:" + string(c)) }
+
+// DeliveryFailed implements app.Metrics.
+func (m *Metrics) DeliveryFailed() { m.inc("delivery_failed") }
 
 // Clock is a manually advanced app.Clock.
 type Clock struct {

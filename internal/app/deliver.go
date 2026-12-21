@@ -14,20 +14,31 @@ import (
 // worker may take it over.
 const DefaultDeliveryLease = 30 * time.Second
 
+// cleanupTimeout bounds the store writes that must happen even when the
+// worker is shutting down.
+const cleanupTimeout = 5 * time.Second
+
+// MessageDispatcher delivers a message through the best available channel.
+// *Dispatcher implements it.
+type MessageDispatcher interface {
+	Dispatch(ctx context.Context, preferred domain.Channel, msg OutboundMessage) (domain.Channel, []domain.DeliveryAttempt, error)
+}
+
 // DeliverOTP is the worker use case: it delivers a queued code exactly once
 // from the recipient's point of view, even though the queue is at-least-once.
 type DeliverOTP struct {
-	Store   OTPStore
-	Senders map[domain.Channel]ChannelSender
-	Clock   Clock
-	Lease   time.Duration
-	Log     *slog.Logger
+	Store      OTPStore
+	Dispatcher MessageDispatcher
+	Clock      Clock
+	Lease      time.Duration
+	Metrics    Metrics
+	Log        *slog.Logger
 }
 
 // Handle processes one delivery message. A nil return acknowledges the
 // message; an error leaves it in the queue for a later retry.
 func (uc *DeliverOTP) Handle(ctx context.Context, msg DeliveryMessage) error {
-	log := uc.Log.With("request_id", msg.RequestID, "channel", string(msg.Channel))
+	log := uc.Log.With("request_id", msg.RequestID)
 	now := uc.Clock.Now()
 
 	otp, err := uc.Store.Get(ctx, msg.RequestID)
@@ -47,12 +58,6 @@ func (uc *DeliverOTP) Handle(ctx context.Context, msg DeliveryMessage) error {
 		return nil
 	}
 
-	sender, ok := uc.Senders[msg.Channel]
-	if !ok {
-		log.ErrorContext(ctx, "delivery dropped: no sender for channel")
-		return nil
-	}
-
 	lease := uc.Lease
 	if lease == 0 {
 		lease = DefaultDeliveryLease
@@ -63,36 +68,38 @@ func (uc *DeliverOTP) Handle(ctx context.Context, msg DeliveryMessage) error {
 		return fmt.Errorf("claim delivery: %w", err)
 	}
 
-	sendErr := sender.Send(ctx, OutboundMessage{IdempotencyKey: msg.RequestID, To: msg.Phone, Code: msg.Code})
+	via, attempts, sendErr := uc.Dispatcher.Dispatch(ctx, msg.Channel,
+		OutboundMessage{IdempotencyKey: msg.RequestID, To: msg.Phone, Code: msg.Code})
 
-	attempt := domain.DeliveryAttempt{
-		RequestID: msg.RequestID,
-		Channel:   sender.Channel(),
-		Provider:  sender.Provider(),
-		Success:   sendErr == nil,
-		At:        uc.Clock.Now(),
-	}
-	if sendErr != nil {
-		attempt.Error = sendErr.Error()
-	}
-	if err := uc.Store.RecordAttempt(ctx, attempt, otp.ExpiresAt); err != nil {
-		// The history is best effort and must not change the outcome.
-		log.WarnContext(ctx, "record attempt failed", "error", err)
+	// From here on the writes must complete even if ctx is cancelled by a
+	// shutdown, or the claim would stay held until its lease expires.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+
+	for _, attempt := range attempts {
+		if err := uc.Store.RecordAttempt(cleanupCtx, attempt, otp.ExpiresAt); err != nil {
+			// The history is best effort and must not change the outcome.
+			log.WarnContext(ctx, "record attempt failed", "error", err)
+		}
 	}
 
 	if sendErr != nil {
-		if err := uc.Store.ReleaseDelivery(ctx, msg.RequestID); err != nil {
+		if err := uc.Store.ReleaseDelivery(cleanupCtx, msg.RequestID); err != nil {
 			log.WarnContext(ctx, "release delivery failed", "error", err)
 		}
-		return fmt.Errorf("send via %s: %w", sender.Provider(), sendErr)
+		if ctx.Err() == nil {
+			uc.Metrics.DeliveryFailed()
+		}
+		return fmt.Errorf("deliver: %w", sendErr)
 	}
 
-	if err := uc.Store.MarkDelivered(ctx, msg.RequestID, sender.Channel(), attempt.At); err != nil {
+	if err := uc.Store.MarkDelivered(cleanupCtx, msg.RequestID, via, uc.Clock.Now()); err != nil {
 		// The code was sent but not recorded. The message stays queued and
 		// is retried once the lease expires; the provider deduplicates on
 		// the idempotency key.
 		return fmt.Errorf("mark delivered: %w", err)
 	}
-	log.InfoContext(ctx, "otp delivered", "provider", sender.Provider())
+	uc.Metrics.Delivered(via)
+	log.InfoContext(ctx, "otp delivered", "channel", string(via), "preferred", string(msg.Channel))
 	return nil
 }
