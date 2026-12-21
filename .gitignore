@@ -1,0 +1,5 @@
+/bin/
+/var/
+.env
+*.local.env
+coverage.out
