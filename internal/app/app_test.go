@@ -1,0 +1,360 @@
+package app_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
+	"testing"
+	"time"
+
+	"relay/internal/app"
+	"relay/internal/app/apptest"
+	"relay/internal/domain"
+)
+
+const (
+	phone = "+33612345678"
+	code  = "042137"
+)
+
+var hashKey = []byte("unit-test-key")
+
+type fixture struct {
+	store  *apptest.Store
+	queue  *apptest.Queue
+	clock  *apptest.Clock
+	sms    *apptest.Sender
+	send   *app.SendOTP
+	verify *app.VerifyOTP
+	worker *app.DeliverOTP
+}
+
+func newFixture() *fixture {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	f := &fixture{
+		store: apptest.NewStore(),
+		queue: &apptest.Queue{},
+		clock: &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)},
+		sms:   &apptest.Sender{Ch: domain.ChannelSMS},
+	}
+	f.send = &app.SendOTP{Store: f.store, Queue: f.queue, Clock: f.clock, Codes: apptest.Codes{Code: code}, IDs: &apptest.IDs{}, HashKey: hashKey, Log: log}
+	f.verify = &app.VerifyOTP{Store: f.store, Clock: f.clock, HashKey: hashKey, Log: log}
+	f.worker = &app.DeliverOTP{
+		Store:   f.store,
+		Senders: map[domain.Channel]app.ChannelSender{domain.ChannelSMS: f.sms},
+		Clock:   f.clock,
+		Log:     log,
+	}
+	return f
+}
+
+func (f *fixture) mustSend(t *testing.T) string {
+	t.Helper()
+	id, err := f.send.Execute(context.Background(), app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func (f *fixture) verifyResult(t *testing.T, id, c string) app.VerifyResult {
+	t.Helper()
+	r, err := f.verify.Execute(context.Background(), id, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestSendOTPStoresHashAndQueuesCode(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+
+	otp, err := f.store.Get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(otp.CodeHash) == code || len(otp.CodeHash) != 32 {
+		t.Errorf("store must hold a hash, got %q", otp.CodeHash)
+	}
+	if !otp.ExpiresAt.Equal(f.clock.Now().Add(10 * time.Minute)) {
+		t.Errorf("ExpiresAt = %v", otp.ExpiresAt)
+	}
+	if len(f.queue.Published) != 1 {
+		t.Fatalf("published = %d, want 1", len(f.queue.Published))
+	}
+	msg := f.queue.Published[0]
+	if msg.RequestID != id || msg.Code != code || msg.Phone != phone || msg.Channel != domain.ChannelSMS {
+		t.Errorf("unexpected message: %+v", msg)
+	}
+}
+
+func TestSendOTPRejectsInvalidInput(t *testing.T) {
+	f := newFixture()
+	cases := []struct {
+		in   app.SendOTPInput
+		want error
+	}{
+		{app.SendOTPInput{Phone: "0612345678", Channel: domain.ChannelSMS, ClientID: "c"}, domain.ErrInvalidPhone},
+		{app.SendOTPInput{Phone: phone, Channel: "fax", ClientID: "c"}, domain.ErrInvalidChannel},
+		{app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS}, domain.ErrInvalidClientID},
+	}
+	for _, c := range cases {
+		if _, err := f.send.Execute(context.Background(), c.in); !errors.Is(err, c.want) {
+			t.Errorf("Execute(%+v) = %v, want %v", c.in, err, c.want)
+		}
+	}
+	if len(f.queue.Published) != 0 {
+		t.Error("nothing must be queued for invalid input")
+	}
+}
+
+func TestSendOTPFailsWhenQueueFails(t *testing.T) {
+	f := newFixture()
+	f.queue.Err = errors.New("queue down")
+	if _, err := f.send.Execute(context.Background(), app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "c"}); err == nil {
+		t.Fatal("want error when the queue is down")
+	}
+}
+
+func TestVerifyOK(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	if r := f.verifyResult(t, id, code); r != app.VerifyOK {
+		t.Fatalf("result = %s, want ok", r)
+	}
+}
+
+func TestVerifyCodeIsSingleUse(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	f.verifyResult(t, id, code)
+	if r := f.verifyResult(t, id, code); r != app.VerifyInvalid {
+		t.Fatalf("second use = %s, want invalid", r)
+	}
+}
+
+func TestVerifyInvalid(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	for _, c := range []string{"000000", "", "abc", "0421370"} {
+		if r := f.verifyResult(t, id, c); r != app.VerifyInvalid {
+			t.Errorf("verify(%q) = %s, want invalid", c, r)
+		}
+	}
+	if r := f.verifyResult(t, "unknown-request", code); r != app.VerifyInvalid {
+		t.Errorf("unknown request = %s, want invalid", r)
+	}
+}
+
+func TestVerifyExpired(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	f.clock.Advance(10 * time.Minute)
+	if r := f.verifyResult(t, id, code); r != app.VerifyExpired {
+		t.Fatalf("result = %s, want expired", r)
+	}
+}
+
+func TestVerifyBlocksAfterFiveAttempts(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	for i := range 5 {
+		if r := f.verifyResult(t, id, "000000"); r != app.VerifyInvalid {
+			t.Fatalf("attempt %d = %s, want invalid", i+1, r)
+		}
+	}
+	// Even the right code is refused once blocked.
+	if r := f.verifyResult(t, id, code); r != app.VerifyTooManyAttempts {
+		t.Fatalf("after 5 failures = %s, want too_many_attempts", r)
+	}
+}
+
+func TestVerifyFifthAttemptCanSucceed(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	for range 4 {
+		f.verifyResult(t, id, "000000")
+	}
+	if r := f.verifyResult(t, id, code); r != app.VerifyOK {
+		t.Fatalf("fifth attempt = %s, want ok", r)
+	}
+}
+
+func TestVerifyConcurrentGuessesNeverExceedLimit(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	var wg sync.WaitGroup
+	results := make(chan app.VerifyResult, 50)
+	for range 50 {
+		wg.Go(func() {
+			r, err := f.verify.Execute(context.Background(), id, "000000")
+			if err == nil {
+				results <- r
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+	invalid := 0
+	for r := range results {
+		if r == app.VerifyInvalid {
+			invalid++
+		}
+	}
+	if invalid != 5 {
+		t.Fatalf("compared guesses = %d, want exactly 5", invalid)
+	}
+}
+
+func TestVerifyConcurrentCorrectCodeWinsOnce(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for range 5 {
+		wg.Go(func() {
+			if r, _ := f.verify.Execute(context.Background(), id, code); r == app.VerifyOK {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if ok != 1 {
+		t.Fatalf("ok results = %d, want exactly 1", ok)
+	}
+}
+
+func TestVerifyStoreFailureIsAnError(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	f.store.Err = errors.New("store down")
+	if _, err := f.verify.Execute(context.Background(), id, code); err == nil {
+		t.Fatal("want technical error")
+	}
+}
+
+func TestDeliverSendsAndMarksSent(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	if err := f.worker.Handle(context.Background(), f.queue.Published[0]); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sms.Sent) != 1 || f.sms.Sent[0].Code != code || f.sms.Sent[0].To != phone || f.sms.Sent[0].IdempotencyKey != id {
+		t.Fatalf("sent = %+v", f.sms.Sent)
+	}
+	otp, _ := f.store.Get(context.Background(), id)
+	if otp.DeliveryStatus != domain.DeliverySent || otp.DeliveredVia != domain.ChannelSMS {
+		t.Errorf("delivery state = %+v", otp)
+	}
+	if len(f.store.Attempts) != 1 || !f.store.Attempts[0].Success {
+		t.Errorf("attempts = %+v", f.store.Attempts)
+	}
+}
+
+func TestDeliverIsIdempotent(t *testing.T) {
+	f := newFixture()
+	f.mustSend(t)
+	msg := f.queue.Published[0]
+	for range 3 {
+		if err := f.worker.Handle(context.Background(), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.sms.Sent) != 1 {
+		t.Fatalf("codes sent = %d, want 1", len(f.sms.Sent))
+	}
+}
+
+func TestDeliverConcurrentDuplicatesSendOnce(t *testing.T) {
+	f := newFixture()
+	f.mustSend(t)
+	msg := f.queue.Published[0]
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() { _ = f.worker.Handle(context.Background(), msg) })
+	}
+	wg.Wait()
+	if len(f.sms.Sent) != 1 {
+		t.Fatalf("codes sent = %d, want 1", len(f.sms.Sent))
+	}
+}
+
+func TestDeliverFailureKeepsMessageAndAllowsRetry(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	msg := f.queue.Published[0]
+
+	f.sms.Err = errors.New("provider down")
+	if err := f.worker.Handle(context.Background(), msg); err == nil {
+		t.Fatal("want error so the message is not acknowledged")
+	}
+	otp, _ := f.store.Get(context.Background(), id)
+	if otp.DeliveryStatus != domain.DeliveryQueued {
+		t.Errorf("status after failure = %s, want queued", otp.DeliveryStatus)
+	}
+
+	f.sms.Err = nil
+	if err := f.worker.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.sms.Sent) != 1 {
+		t.Fatalf("codes sent = %d, want 1", len(f.sms.Sent))
+	}
+	if len(f.store.Attempts) != 2 || f.store.Attempts[0].Success || !f.store.Attempts[1].Success {
+		t.Errorf("attempts = %+v", f.store.Attempts)
+	}
+}
+
+func TestDeliverHeldByLeaseWhenRecordingFails(t *testing.T) {
+	f := newFixture()
+	f.mustSend(t)
+	msg := f.queue.Published[0]
+
+	// Sent, but the status update fails: the claim stays held.
+	f.store.MarkDeliveredErr = errors.New("store hiccup")
+	if err := f.worker.Handle(context.Background(), msg); err == nil {
+		t.Fatal("want error")
+	}
+	f.store.MarkDeliveredErr = nil
+
+	// A redelivery within the lease must not send a second code.
+	if err := f.worker.Handle(context.Background(), msg); !errors.Is(err, domain.ErrDeliveryNotClaimable) {
+		t.Fatalf("redelivery within lease = %v, want ErrDeliveryNotClaimable", err)
+	}
+	if len(f.sms.Sent) != 1 {
+		t.Fatalf("codes sent = %d, want 1", len(f.sms.Sent))
+	}
+
+	// After the lease the delivery is taken over (the provider deduplicates
+	// on the idempotency key).
+	f.clock.Advance(app.DefaultDeliveryLease + time.Second)
+	if err := f.worker.Handle(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	if f.sms.Sent[0].IdempotencyKey != f.sms.Sent[1].IdempotencyKey {
+		t.Error("retries must reuse the idempotency key")
+	}
+}
+
+func TestDeliverDropsExpiredAndUnknown(t *testing.T) {
+	f := newFixture()
+	f.mustSend(t)
+	msg := f.queue.Published[0]
+	f.clock.Advance(11 * time.Minute)
+	if err := f.worker.Handle(context.Background(), msg); err != nil {
+		t.Fatalf("expired otp must be acknowledged, got %v", err)
+	}
+	msg.RequestID = "unknown"
+	if err := f.worker.Handle(context.Background(), msg); err != nil {
+		t.Fatalf("unknown otp must be acknowledged, got %v", err)
+	}
+	if len(f.sms.Sent) != 0 {
+		t.Fatal("nothing must be sent")
+	}
+}
