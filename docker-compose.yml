@@ -1,5 +1,15 @@
 # Local stack. Host ports are bound to 127.0.0.1 and can be overridden.
+# The AWS credentials below are dummies required by the SDK: the emulators
+# accept any value. `make up` generates var/dev.env with a random hash key.
 name: relay
+
+x-aws-env: &aws-env
+  AWS_REGION: eu-west-1
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+  AWS_ENDPOINT_URL_SQS: http://elasticmq:9324
+  BOOTSTRAP_LOCAL: "true"
 
 services:
   dynamodb:
@@ -19,6 +29,40 @@ services:
       - "127.0.0.1:${SQS_PORT:-8724}:9324"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null 'http://localhost:9324/?Action=ListQueues' || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    image: relay:dev
+    command: ["api"]
+    env_file: var/dev.env
+    environment:
+      <<: *aws-env
+    ports:
+      - "127.0.0.1:${API_HTTP_PORT:-8780}:8080"
+      - "127.0.0.1:${API_GRPC_PORT:-8790}:9090"
+    depends_on:
+      dynamodb: { condition: service_healthy }
+      elasticmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/healthz || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    image: relay:dev
+    command: ["worker"]
+    environment:
+      <<: *aws-env
+    ports:
+      - "127.0.0.1:${WORKER_HTTP_PORT:-8781}:8081"
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8081/healthz || exit 1"]
       interval: 3s
       timeout: 3s
       retries: 20

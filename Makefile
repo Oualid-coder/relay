@@ -9,6 +9,21 @@ GRPC_GATEWAY_VERSION := v2.34.0
 GOLANGCI_LINT_VERSION := v2.15.0
 GOVULNCHECK_VERSION := v1.10.0
 
+# Environment for running the binaries and the integration tests on the host
+# against the emulators started by `make up`. Credentials are dummies.
+DYNAMODB_PORT ?= 8700
+SQS_PORT ?= 8724
+LOCAL_ENV = AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \
+	AWS_ENDPOINT_URL_DYNAMODB=http://localhost:$(DYNAMODB_PORT) \
+	AWS_ENDPOINT_URL_SQS=http://localhost:$(SQS_PORT) \
+	BOOTSTRAP_LOCAL=true
+
+.DEFAULT_GOAL := help
+
+.PHONY: help
+help: ## List the targets
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "%-18s %s\n", $$1, $$2}'
+
 .PHONY: tools
 tools: ## Install pinned build tools into ./bin
 	GOBIN=$(BIN) go install github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
@@ -18,6 +33,50 @@ tools: ## Install pinned build tools into ./bin
 	GOBIN=$(BIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 	GOBIN=$(BIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
+$(BIN)/buf $(BIN)/golangci-lint $(BIN)/govulncheck:
+	$(MAKE) tools
+
 .PHONY: proto
-proto: ## Lint and generate gRPC + gateway code
+proto: $(BIN)/buf ## Lint the proto files and regenerate the Go code
 	cd api/proto && PATH="$(BIN):$$PATH" buf lint && PATH="$(BIN):$$PATH" buf generate
+
+# A random development key, generated once and never committed.
+var/dev.env:
+	@mkdir -p var
+	@printf 'OTP_HASH_KEY=%s\n' "$$(openssl rand -hex 32)" > $@
+	@echo "generated $@"
+
+.PHONY: up
+up: var/dev.env ## Build and start the whole stack (waits until healthy)
+	docker compose up -d --build --wait
+
+.PHONY: down
+down: ## Stop the stack and drop its data
+	docker compose down -v --remove-orphans
+
+.PHONY: test
+test: ## Unit tests (no network, no Docker)
+	go test -race -count=1 ./...
+
+.PHONY: test-integration
+test-integration: ## Integration tests against the emulators (needs `make up`)
+	$(LOCAL_ENV) go test -race -count=1 -tags integration ./...
+
+.PHONY: lint
+lint: $(BIN)/golangci-lint $(BIN)/govulncheck ## go vet, golangci-lint and govulncheck
+	go vet -tags integration ./...
+	$(BIN)/golangci-lint run --build-tags integration ./...
+	$(BIN)/govulncheck ./...
+
+.PHONY: run-api
+run-api: var/dev.env ## Run the API on the host against the emulators
+	set -a && . ./var/dev.env && set +a && \
+	$(LOCAL_ENV) GRPC_ADDR=$${GRPC_ADDR:-:8792} HTTP_ADDR=$${HTTP_ADDR:-:8782} go run ./cmd/api
+
+.PHONY: run-worker
+run-worker: ## Run the worker on the host against the emulators
+	$(LOCAL_ENV) WORKER_HTTP_ADDR=$${WORKER_HTTP_ADDR:-:8783} go run ./cmd/worker
+
+.PHONY: demo
+demo: up ## Start everything, send an OTP over REST and verify it
+	./scripts/demo.sh

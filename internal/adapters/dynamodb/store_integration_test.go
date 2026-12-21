@@ -45,7 +45,9 @@ func newTestStore(t *testing.T) (*Store, *dynamodb.Client, string) {
 	return NewStore(client, table), client, table
 }
 
-var t0 = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+// t0 is "now": the emulator enforces TTL, so fixtures must not be created
+// already expired.
+var t0 = time.Now().UTC().Truncate(time.Second)
 
 func createOTP(t *testing.T, s *Store, id string) *domain.OTP {
 	t.Helper()
@@ -131,12 +133,9 @@ func TestIncrementAttemptsStopsAtLimitUnderConcurrency(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if okCount != 5 || blocked != 15 {
-		t.Fatalf("ok = %d, blocked = %d; want 5 and 15", okCount, blocked)
-	}
 	got, _ := s.Get(ctx, "req-1")
-	if got.Attempts != 5 {
-		t.Errorf("attempts = %d, want 5", got.Attempts)
+	if okCount != 5 || blocked != 15 || got.Attempts != 5 {
+		t.Fatalf("ok = %d, blocked = %d, stored attempts = %d; want 5, 15 and 5", okCount, blocked, got.Attempts)
 	}
 	if err := s.IncrementAttempts(ctx, "missing", 5); !errors.Is(err, domain.ErrTooManyAttempts) {
 		t.Errorf("missing item = %v", err)
@@ -255,5 +254,39 @@ func TestAttemptsHistory(t *testing.T) {
 	// The history does not disturb the OTP item itself.
 	if _, err := s.Get(ctx, "req-1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExpiredItemsAreDeletedByTTL(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	past := time.Now().Add(-time.Hour)
+	otp, err := domain.NewOTP("req-expired", "client-a", "+33612345678", domain.ChannelSMS, []byte{1}, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Create(ctx, otp); err != nil {
+		t.Fatal(err)
+	}
+	createOTP(t, s, "req-live")
+
+	// TTL deletion is asynchronous (and can take much longer on real AWS,
+	// which is why the use cases also check the expiry themselves).
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		_, err := s.Get(ctx, "req-expired")
+		if errors.Is(err, domain.ErrOTPNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expired item still present after 60s")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if _, err := s.Get(ctx, "req-live"); err != nil {
+		t.Errorf("live item must survive: %v", err)
 	}
 }
