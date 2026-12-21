@@ -3,3 +3,9 @@
 .env
 *.local.env
 coverage.out
+
+# Terraform working directories (the provider lock file is committed)
+.terraform/
+.terraform-lint/
+*.tfplan
+infra/terraform/build/

@@ -42,14 +42,13 @@ $(BIN)/buf $(BIN)/golangci-lint $(BIN)/govulncheck:
 proto: $(BIN)/buf ## Lint the proto files and regenerate the Go code
 	cd api/proto && PATH="$(BIN):$$PATH" buf lint && PATH="$(BIN):$$PATH" buf generate
 
-# A random development key, generated once and never committed.
-var/dev.env:
-	@mkdir -p var
-	@printf 'OTP_HASH_KEY=%s\n' "$$(openssl rand -hex 32)" > $@
-	@echo "generated $@"
+# Random local-only secrets, generated once and never committed.
+.PHONY: dev-env
+dev-env:
+	@./scripts/dev-env.sh
 
 .PHONY: up
-up: var/dev.env ## Build and start the whole stack (waits until healthy)
+up: dev-env ## Build and start the whole stack (waits until healthy)
 	docker compose up -d --build --wait
 
 .PHONY: down
@@ -71,7 +70,7 @@ lint: $(BIN)/golangci-lint $(BIN)/govulncheck ## go vet, golangci-lint and govul
 	$(BIN)/govulncheck ./...
 
 .PHONY: run-api
-run-api: var/dev.env ## Run the API on the host against the emulators
+run-api: dev-env ## Run the API on the host against the emulators
 	set -a && . ./var/dev.env && set +a && \
 	$(LOCAL_ENV) GRPC_ADDR=$${GRPC_ADDR:-:8792} HTTP_ADDR=$${HTTP_ADDR:-:8782} go run ./cmd/api
 
@@ -84,7 +83,7 @@ demo: up ## Start everything, send an OTP over REST and verify it
 	./scripts/demo.sh
 
 .PHONY: demo-pubsub
-demo-pubsub: var/dev.env ## Same demo with Google Cloud Pub/Sub instead of SQS (configuration only)
+demo-pubsub: dev-env ## Same demo with Google Cloud Pub/Sub instead of SQS (configuration only)
 	QUEUE_BACKEND=pubsub docker compose up -d --build --wait
 	./scripts/demo.sh
 	@echo "queue backend in use: $$(docker compose logs api --no-log-prefix | jq -Rr 'fromjson? | select(.msg == "api started") | .queue_backend' | tail -n 1)"
@@ -93,3 +92,33 @@ demo-pubsub: var/dev.env ## Same demo with Google Cloud Pub/Sub instead of SQS (
 .PHONY: chaos
 chaos: up ## Measured failure scenario: 1000 OTPs with an SMS outage in the middle
 	$(LOCAL_ENV) go run ./cmd/chaos
+
+# --- Terraform (pinned, runs in a container against the local emulators) ---
+
+infra/terraform/build/worker.zip: $(shell find cmd/lambda internal -name '*.go' -not -name '*_test.go') go.mod go.sum
+	@mkdir -p infra/terraform/build
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags lambda.norpc -o infra/terraform/build/bootstrap ./cmd/lambda
+	cd infra/terraform/build && zip -q -j -X worker.zip bootstrap
+
+.PHONY: lambda-zip
+lambda-zip: infra/terraform/build/worker.zip ## Build the Lambda deployment package
+
+.PHONY: tf-init
+tf-init: up
+	./scripts/tf.sh local init -input=false
+
+.PHONY: tf-plan
+tf-plan: tf-init lambda-zip ## terraform plan against the local emulators (remote state in the S3 emulator)
+	./scripts/tf.sh local plan -input=false
+
+.PHONY: tf-apply
+tf-apply: tf-init lambda-zip ## terraform apply against the local emulators
+	./scripts/tf.sh local apply -input=false -auto-approve
+
+.PHONY: tf-destroy
+tf-destroy: tf-init lambda-zip ## Remove what tf-apply created in the emulators
+	./scripts/tf.sh local destroy -input=false -auto-approve
+
+.PHONY: tf-lint
+tf-lint: ## terraform fmt, validate (local and aws) and tflint, all pinned
+	./scripts/tf-lint.sh
