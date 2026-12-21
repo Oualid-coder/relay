@@ -1,0 +1,16 @@
+# The worker as an AWS Lambda function (custom runtime on Amazon Linux 2023).
+# The base image ships the Lambda Runtime Interface Emulator, so the same
+# image runs locally: POST an event to
+# http://localhost:8080/2015-03-31/functions/function/invocations
+FROM golang:1.26.11-alpine3.24 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY api ./api
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -tags lambda.norpc -o /out/bootstrap ./cmd/lambda
+
+FROM public.ecr.aws/lambda/provided:al2023.2026.12.05.12
+COPY --from=build /out/bootstrap /var/runtime/bootstrap
+CMD ["bootstrap"]

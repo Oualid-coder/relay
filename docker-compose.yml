@@ -90,6 +90,25 @@ services:
       timeout: 3s
       retries: 20
 
+  # The worker as a Lambda function, served by the Runtime Interface Emulator
+  # built into the base image. Nothing triggers it locally: tests invoke it.
+  lambda:
+    build:
+      context: .
+      dockerfile: Dockerfile.lambda
+    image: relay-lambda:dev
+    environment:
+      <<: *aws-env
+    ports:
+      - "127.0.0.1:${LAMBDA_PORT:-8786}:8080"
+    depends_on:
+      dynamodb: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/8080' || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   prometheus:
     image: prom/prometheus:v3.16.0
     volumes:

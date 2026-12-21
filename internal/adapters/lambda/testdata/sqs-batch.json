@@ -1,0 +1,68 @@
+{
+  "Records": [
+    {
+      "messageId": "059f36b4-87a3-44ab-83d2-661975830a7d",
+      "receiptHandle": "AQEBwJnKyrHigUMZj6rYigCgxlaS3SLy0a...",
+      "body": "{\"request_id\":\"req-1\",\"client_id\":\"client-a\",\"phone\":\"+14155550101\",\"channel\":\"sms\",\"code\":\"111111\"}",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "SentTimestamp": "1545082649183",
+        "SenderId": "AIDAEXAMPLEEXAMPLE0000",
+        "ApproximateFirstReceiveTimestamp": "1545082649185"
+      },
+      "messageAttributes": {},
+      "md5OfBody": "e4e68fb7bd0e697a0ae8f1bb342846b3",
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:eu-west-1:123456789012:relay-deliveries",
+      "awsRegion": "eu-west-1"
+    },
+    {
+      "messageId": "2e1424d4-f796-459a-8184-9c92662be6da",
+      "receiptHandle": "AQEBzWwaftRI0KuVm4tP+/7q1rGgNqicHq...",
+      "body": "{\"request_id\":\"req-2\",\"client_id\":\"client-a\",\"phone\":\"+14155550102\",\"channel\":\"whatsapp\",\"code\":\"222222\"}",
+      "attributes": {
+        "ApproximateReceiveCount": "3",
+        "SentTimestamp": "1545082650636",
+        "SenderId": "AIDAEXAMPLEEXAMPLE0000",
+        "ApproximateFirstReceiveTimestamp": "1545082650649"
+      },
+      "messageAttributes": {},
+      "md5OfBody": "e4e68fb7bd0e697a0ae8f1bb342846b3",
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:eu-west-1:123456789012:relay-deliveries",
+      "awsRegion": "eu-west-1"
+    },
+    {
+      "messageId": "9b1f7c3e-1c7a-4f3d-9a57-0d7f6c2e4b11",
+      "receiptHandle": "AQEBl2bPp9T3pT1F0xk5yQ1c0d9Qm8mY2w...",
+      "body": "this is not json",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "SentTimestamp": "1545082651000",
+        "SenderId": "AIDAEXAMPLEEXAMPLE0000",
+        "ApproximateFirstReceiveTimestamp": "1545082651010"
+      },
+      "messageAttributes": {},
+      "md5OfBody": "0f0c3d1e3c2b1a09f8e7d6c5b4a39281",
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:eu-west-1:123456789012:relay-deliveries",
+      "awsRegion": "eu-west-1"
+    },
+    {
+      "messageId": "c4d2a7e0-5b6f-4d0a-8f3e-7a9b1c2d3e4f",
+      "receiptHandle": "AQEB7r0n2QmWq3xY6l1uJ8v5Zc4b9d0e1f...",
+      "body": "{\"request_id\":\"req-3\",\"client_id\":\"client-b\",\"phone\":\"+14155550103\",\"channel\":\"email\",\"code\":\"333333\"}",
+      "attributes": {
+        "ApproximateReceiveCount": "1",
+        "SentTimestamp": "1545082652000",
+        "SenderId": "AIDAEXAMPLEEXAMPLE0000",
+        "ApproximateFirstReceiveTimestamp": "1545082652020"
+      },
+      "messageAttributes": {},
+      "md5OfBody": "7c9e6679f4a3b2c1d0e9f8a7b6c5d4e3",
+      "eventSource": "aws:sqs",
+      "eventSourceARN": "arn:aws:sqs:eu-west-1:123456789012:relay-deliveries",
+      "awsRegion": "eu-west-1"
+    }
+  ]
+}
