@@ -59,7 +59,7 @@ func TestFullFlowAgainstEmulators(t *testing.T) {
 
 	log := slog.New(slog.DiscardHandler)
 	store := dynamodb.NewStore(ddb, name)
-	queue := sqs.NewQueue(sqsClient, queueURL, log)
+	queue := sqs.NewQueue(sqsClient, queueURL, time.Second, log)
 	key := []byte("integration-test-key")
 	sender := &apptest.Sender{Ch: domain.ChannelSMS}
 

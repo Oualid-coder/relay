@@ -31,8 +31,6 @@ import (
 	"relay/internal/resilience"
 )
 
-const shutdownTimeout = 10 * time.Second
-
 func main() {
 	if err := run(); err != nil {
 		slog.Error("api stopped", "error", err)
@@ -83,7 +81,7 @@ func run() error {
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
 			Store:      store,
-			Queue:      sqs.NewQueue(sqsClient, queueURL, log),
+			Queue:      sqs.NewQueue(sqsClient, queueURL, cfg.ShutdownGrace, log),
 			Limiter:    dynamodb.NewRateLimiter(ddb, cfg.Table, clock.Now),
 			ClientRate: resilience.Rate{Burst: cfg.ClientRateBurst, PerSecond: cfg.ClientRatePerSecond},
 			PhoneRate:  resilience.Rate{Burst: cfg.PhoneRateBurst, PerSecond: cfg.PhoneRatePerSecond},
@@ -129,12 +127,26 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	log.Info("api shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	// Stop accepting, let in-flight requests finish, and force the stop if
+	// they outlast the grace period.
+	log.Info("api shutting down", "grace", cfg.ShutdownGrace.String())
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace)
 	defer cancel()
-	grpcServer.GracefulStop()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("http shutdown: %w", err)
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+	httpErr := httpServer.Shutdown(shutdownCtx)
+	select {
+	case <-stopped:
+	case <-shutdownCtx.Done():
+		log.Warn("grace period over: closing remaining gRPC connections")
+		grpcServer.Stop()
 	}
+	if httpErr != nil && !errors.Is(httpErr, http.ErrServerClosed) {
+		return fmt.Errorf("http shutdown: %w", httpErr)
+	}
+	log.Info("api stopped cleanly")
 	return nil
 }
