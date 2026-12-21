@@ -1,0 +1,147 @@
+# GitLab CI, equivalent to .github/workflows/ci.yml. Every image is pinned.
+
+stages:
+  - lint
+  - test
+  - test-integration
+  - security
+  - build
+  - terraform-validate
+
+variables:
+  GO_IMAGE: golang:1.26.11-bookworm
+  DOCKER_VERSION: "27.3.1"
+  TERRAFORM_IMAGE: hashicorp/terraform:1.17.3
+  TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  GOPATH: $CI_PROJECT_DIR/.go
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.go:
+  image: $GO_IMAGE
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .go/pkg/mod/
+
+lint:
+  extends: .go
+  stage: lint
+  script:
+    - make lint-go
+
+test:
+  extends: .go
+  stage: test
+  script:
+    - make test
+
+# The emulators run as job services. The Lambda function image cannot be a
+# service (it has to be built first), so its emulator test is skipped here;
+# it runs in GitHub Actions and locally, where docker compose builds it.
+test-integration:
+  extends: .go
+  stage: test-integration
+  services:
+    - name: amazon/dynamodb-local:3.3.2
+      alias: dynamodb
+      command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    - name: softwaremill/elasticmq-native:1.7.1
+      alias: elasticmq
+    - name: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1-emulators
+      alias: pubsub
+      entrypoint: ["/google-cloud-sdk/platform/pubsub-emulator/bin/cloud-pubsub-emulator"]
+      command: ["--host=0.0.0.0", "--port=8085"]
+  variables:
+    # Dummy credentials: the emulators accept any value.
+    AWS_REGION: eu-west-1
+    AWS_ACCESS_KEY_ID: local
+    AWS_SECRET_ACCESS_KEY: local
+    AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+    AWS_ENDPOINT_URL_SQS: http://elasticmq:9324
+    PUBSUB_EMULATOR_HOST: pubsub:8085
+    BOOTSTRAP_LOCAL: "true"
+    LAMBDA_INVOKE_URL: disabled
+  script:
+    - go test -race -count=1 -tags integration ./...
+
+govulncheck:
+  extends: .go
+  stage: security
+  script:
+    - make vuln
+
+image-scan:
+  stage: security
+  image: docker:${DOCKER_VERSION}-cli
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  script:
+    - docker build -t relay:scan .
+    - docker save relay:scan -o relay-scan.tar
+    - >
+      docker run --rm -v "$PWD/relay-scan.tar:/relay-scan.tar:ro" "$TRIVY_IMAGE"
+      image --quiet --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --input /relay-scan.tar
+
+build:
+  extends: .go
+  stage: build
+  script:
+    - go build ./...
+    - CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -tags lambda.norpc -o build/bootstrap ./cmd/lambda
+  artifacts:
+    paths:
+      - build/bootstrap
+    expire_in: 1 week
+
+build-images:
+  stage: build
+  image: docker:${DOCKER_VERSION}-cli
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  script:
+    - docker build -t relay:ci .
+    - docker build -t relay-lambda:ci -f Dockerfile.lambda .
+
+terraform-validate:
+  stage: terraform-validate
+  image:
+    name: $TERRAFORM_IMAGE
+    entrypoint: [""]
+  variables:
+    TF_IN_AUTOMATION: "1"
+  script:
+    - cd infra/terraform
+    - terraform fmt -check -recursive -diff
+    # validate evaluates filebase64sha256() on the Lambda package: an empty
+    # placeholder is enough.
+    - mkdir -p build && touch build/worker.zip
+    - for e in local aws; do (cd "envs/$e" && terraform init -backend=false -input=false && terraform validate) || exit 1; done
+
+tflint:
+  stage: terraform-validate
+  image:
+    name: $TFLINT_IMAGE
+    entrypoint: [""]
+  script:
+    - cd infra/terraform
+    - tflint --init --config "$PWD/.tflint.hcl"
+    - tflint --recursive --config "$PWD/.tflint.hcl"

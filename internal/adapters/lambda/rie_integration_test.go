@@ -38,6 +38,10 @@ func TestInvokeThroughTheRuntimeInterfaceEmulator(t *testing.T) {
 		invokeURL = "http://localhost:8786/2015-03-31/functions/function/invocations"
 	}
 
+	if invokeURL == "disabled" {
+		t.Skip("LAMBDA_INVOKE_URL=disabled: no function container in this environment")
+	}
+
 	ctx := context.Background()
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
 	if err != nil {

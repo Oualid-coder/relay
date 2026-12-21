@@ -8,6 +8,7 @@ PROTOC_GEN_GO_GRPC_VERSION := v1.6.2
 GRPC_GATEWAY_VERSION := v2.34.0
 GOLANGCI_LINT_VERSION := v2.15.0
 GOVULNCHECK_VERSION := v1.10.0
+TRIVY_IMAGE := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
 # Environment for running the binaries and the integration tests on the host
 # against the emulators started by `make up`. Credentials are dummies.
@@ -35,8 +36,14 @@ tools: ## Install pinned build tools into ./bin
 	GOBIN=$(BIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 	GOBIN=$(BIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
-$(BIN)/buf $(BIN)/golangci-lint $(BIN)/govulncheck:
+$(BIN)/buf:
 	$(MAKE) tools
+
+$(BIN)/golangci-lint:
+	GOBIN=$(BIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+
+$(BIN)/govulncheck:
+	GOBIN=$(BIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
 .PHONY: proto
 proto: $(BIN)/buf ## Lint the proto files and regenerate the Go code
@@ -64,10 +71,23 @@ test-integration: ## Integration tests against the emulators (needs `make up`)
 	$(LOCAL_ENV) go test -race -count=1 -tags integration ./...
 
 .PHONY: lint
-lint: $(BIN)/golangci-lint $(BIN)/govulncheck ## go vet, golangci-lint and govulncheck
+lint: lint-go vuln ## gofmt, go vet, golangci-lint and govulncheck
+
+.PHONY: lint-go
+lint-go: $(BIN)/golangci-lint
+	@test -z "$$(gofmt -l cmd internal)" || { echo "gofmt needed:"; gofmt -l cmd internal; exit 1; }
 	go vet -tags integration ./...
 	$(BIN)/golangci-lint run --build-tags integration ./...
+
+.PHONY: vuln
+vuln: $(BIN)/govulncheck ## Known vulnerabilities reachable from the code
 	$(BIN)/govulncheck ./...
+
+.PHONY: scan-image
+scan-image: ## Build the runtime image and scan it for fixable HIGH/CRITICAL vulnerabilities
+	docker build -q -t relay:scan .
+	docker run --rm -v /var/run/docker.sock:/var/run/docker.sock $(TRIVY_IMAGE) \
+		image --quiet --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed relay:scan
 
 .PHONY: run-api
 run-api: dev-env ## Run the API on the host against the emulators
@@ -122,3 +142,7 @@ tf-destroy: tf-init lambda-zip ## Remove what tf-apply created in the emulators
 .PHONY: tf-lint
 tf-lint: ## terraform fmt, validate (local and aws) and tflint, all pinned
 	./scripts/tf-lint.sh
+
+.PHONY: ci-validate
+ci-validate: ## Validate .gitlab-ci.yml locally (pinned gitlab-ci-local, no account)
+	./scripts/gitlab-ci-validate.sh
