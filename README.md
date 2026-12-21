@@ -110,6 +110,7 @@ The table was designed from the access patterns, not from the entities.
 | 7 | Append a delivery attempt to the history | `DeliverOTP` | `PutItem` |
 | 8 | List the delivery attempts of a request, in order | support / debugging | `Query` on `pk` + `begins_with(sk, "ATTEMPT#")` |
 | 9 | Forget everything after expiry | privacy, cost | TTL |
+| 10 | Take a token from a client's or a phone number's bucket | `SendOTP` (rate limiter) | `GetItem` then `PutItem` + "unchanged since read" condition |
 
 Every pattern is addressed by request id: there is no need for a scan or a secondary index.
 
@@ -121,12 +122,13 @@ Single table, composite primary key:
 | --- | --- | --- | --- |
 | OTP | `OTP#<request_id>` | `META` | `client_id`, `phone`, `channel`, `code_hash`, `attempts`, `used`, `created_at`, `delivery_status`, `lease_until`, `delivered_via`, `delivered_at`, `ttl` |
 | Delivery attempt | `OTP#<request_id>` | `ATTEMPT#<unix_nanos>` | `channel`, `provider`, `success`, `error`, `ttl` |
+| Rate-limit bucket | `RL#<scope>#<id>` | `BUCKET` | `tokens`, `updated_at`, `ttl` |
 
 - **Partition key.** Request ids are random UUIDs, so load spreads evenly and no partition gets hot.
 - **Sort key.** It groups an OTP with its delivery history in one item collection. Pattern 8 is a single `Query`, and the timestamp in the sort key returns attempts in chronological order for free.
 - **TTL.** `ttl` holds the expiry as epoch seconds; DynamoDB deletes expired items on its own. Deletion is asynchronous (it can lag well behind the expiry), so the use cases never rely on it and check the expiry themselves. Attempts share the TTL of their OTP.
 - **Conditional writes instead of locks.** Patterns 3, 4 and 5 are read-modify-write races if done naively. Each one is a single `UpdateItem` with a `ConditionExpression`, so correctness holds with any number of API and worker instances.
-- **Prefixed keys** (`OTP#`) leave room for other entity types in the same table, such as the rate-limiter buckets planned in the roadmap.
+- **Prefixed keys** (`OTP#`, `RL#`) let unrelated entity types share the table: rate-limit buckets live next to the OTPs.
 
 ## Design choices
 
@@ -148,6 +150,89 @@ Single table, composite primary key:
 
 **Emulators: DynamoDB Local and ElasticMQ.** The all-in-one emulator commonly used for this now requires an account and an auth token even for local use, and its free plan is limited to non-commercial use. relay uses the DynamoDB Local image published by AWS and ElasticMQ (Apache-2.0), neither of which needs an account or a token to run. The code only uses the official `aws-sdk-go-v2` and the standard `AWS_ENDPOINT_URL_*` variables: unset them and the same binaries talk to real AWS. Note that DynamoDB Local is distributed under its own AWS licence agreement, not an open-source licence.
 
+## Resilience
+
+Providers fail. The worker is built so that a failing provider costs latency, never a lost or duplicated code.
+
+| Mechanism | Behaviour | Where |
+| --- | --- | --- |
+| Retries | Transient errors and timeouts are retried up to 3 calls per provider, with capped exponential backoff and jitter (delay drawn in `[ceiling/2, ceiling)`, ceiling doubling from 100 ms to 2 s). Permanent errors (the provider's 4xx) are never retried. | `internal/resilience/backoff.go`, `internal/app/dispatch.go` |
+| Circuit breaker | One per provider, in-house and dependency-free. Closed, then open after 5 consecutive failures, then half-open after a 10 s cooldown with a single probe: success closes it, failure reopens it. A permanent error counts as a healthy answer. | `internal/resilience/breaker.go` |
+| Fallback | When a channel is exhausted or its breaker is open, the next channel takes over (`sms -> whatsapp -> email`, starting at the preferred channel and wrapping around). Each switch is logged and counted. | `internal/domain/channel.go`, `internal/app/dispatch.go` |
+| Queue-level retry | If every channel fails, the claim is released and the message stays in the queue until the visibility timeout. | `internal/app/deliver.go` |
+| Rate limiting | Token buckets per `client_id` (burst 60, 5/s) and per phone number (burst 3, one more every 20 s). Rejections are `RESOURCE_EXHAUSTED` / HTTP 429. The limiter fails closed. | `internal/resilience/tokenbucket.go` |
+| Graceful shutdown | On SIGTERM the API stops accepting and drains in-flight requests. The worker stops receiving, lets in-flight deliveries finish for a grace period (10 s), then cancels the stragglers, releases their claim and makes their messages visible again at once. | `internal/adapters/sqs/queue.go`, `cmd/*/main.go` |
+
+**Distributed rate limiter.** The limiter is a port with two adapters. The in-memory one serves tests. The DynamoDB one stores each bucket as an item (`pk = RL#<scope>#<id>`, `sk = BUCKET`, tokens in thousandths, last update, TTL) and takes a token optimistically: read the bucket, compute the refill with a pure function, write it back with a `ConditionExpression` asserting nobody changed it in between, and replay on conflict. The integration test fires 40 concurrent calls from 4 limiter instances at a bucket of 5: exactly 5 pass. Buckets expire through TTL once they would be full again.
+
+**What is not distributed.** Circuit breakers live in each worker's memory: every worker discovers an outage by itself (5 failed calls each). That is a deliberate trade-off against a shared store on the hot path.
+
+### Fault injection
+
+The fake providers can misbehave, per channel, from the environment (`FAKE_SMS_ERROR_RATE`, `FAKE_SMS_LATENCY`, `FAKE_SMS_TIMEOUT_RATE`, `FAKE_SMS_PERMANENT_ERROR_RATE`, `FAKE_SMS_DOWN`, same for `WHATSAPP` and `EMAIL`) or at runtime through the worker's admin endpoint:
+
+```sh
+curl -X PUT localhost:8781/admin/faults/sms -d '{"down":true}'   # outage
+curl -X PUT localhost:8781/admin/faults/sms -d '{}'              # repaired
+```
+
+### Measured chaos scenario
+
+`make chaos` sends 1,000 OTPs at 25/s, takes the SMS provider down for the middle 40% of the run, and reports what happened. Delivery counts are read from DynamoDB, resilience counts from the worker's metrics. Output of an actual run on a laptop (figures vary slightly from run to run, the random 2% baseline error rate included):
+
+```
+Scenario: 1000 OTPs at 25/s over 20 clients, preferred channel SMS.
+Baseline faults: SMS 20ms + 2% errors, WhatsApp 30ms + 2% errors, email 50ms.
+SMS provider DOWN from request 301 to request 700.
+
+[  12.0s] SMS provider is DOWN
+[  28.0s] SMS provider is BACK
+[  40.3s] all requests sent, waiting for the queue to drain
+
+RESULTS
+  requests sent              1000
+  accepted by the API        1000
+  rejected (rate limit)      0
+  API errors                 0
+  delivered                  1000
+    via sms                  495
+    via whatsapp             505
+    via email                0
+  lost (accepted, never delivered)   0
+  delivered twice                    0
+
+  outage duration            16.0s
+  channel fallbacks          505 (sms>whatsapp 505, whatsapp>email 0)
+  provider calls             1029 (29 failed)
+  retries                    28
+  SMS breaker opened         2 time(s)
+  SMS calls short-circuited  504
+  messages requeued (all channels failed)  0
+
+  request-to-delivery latency   p50 37ms   p95 124ms   p99 177ms   max 303ms
+  send phase 40.3s, drain 2.3s
+```
+
+Reading the run: the breaker opened after 5 consecutive failed calls and short-circuited the SMS provider for the rest of the outage, so 504 messages went straight to WhatsApp without waiting on a dead provider. A probe at the 10-second mark failed and reopened the breaker (hence "opened 2 times"); SMS traffic resumed with the first successful probe after the repair. The remaining failed calls are the 2% baseline errors, absorbed by retries. No request was lost and none was delivered twice.
+
+### Observability
+
+`make up` also starts Prometheus (`localhost:8791`) and Grafana (`localhost:8730`, anonymous read-only, dashboard "relay - OTP delivery" provisioned from `deploy/grafana`).
+
+| Metric | Meaning |
+| --- | --- |
+| `relay_otp_requests_total{channel}` | accepted requests |
+| `relay_rate_limited_total{scope}` | rate-limiter rejections |
+| `relay_otp_verifications_total{result}` | verification outcomes |
+| `relay_send_attempts_total{provider,outcome}`, `relay_send_duration_seconds` | calls to providers and their duration |
+| `relay_send_retries_total{provider}` | retries |
+| `relay_channel_fallbacks_total{from,to}` | channel switches |
+| `relay_breaker_state{provider}`, `relay_breaker_transitions_total`, `relay_breaker_rejections_total` | breaker state (0 closed, 1 open, 2 half-open), transitions, short-circuited calls |
+| `relay_otp_delivered_total{channel}`, `relay_delivery_latency_seconds` | deliveries and request-to-delivery latency |
+| `relay_delivery_failures_total` | messages for which every channel failed |
+
+Alert rules (`deploy/prometheus/alerts.yml`): breaker open for 30 s, more than 20% of calls to a provider failing, deliveries failing on every channel, sustained rate-limit rejections.
+
 ## Running it
 
 Requirements: Go 1.26, Docker with Compose, `make`, `curl`, `jq`, `openssl`.
@@ -158,6 +243,7 @@ make up                 # build and start api, worker, DynamoDB Local, ElasticMQ
 make demo               # send an OTP over REST, read the code from the logs, verify it
 make test               # unit tests
 make test-integration   # integration tests against the emulators
+make chaos              # measured failure scenario (SMS outage mid-run)
 make lint               # go vet, golangci-lint, govulncheck
 make down               # stop and wipe
 ```
@@ -166,7 +252,7 @@ make down               # stop and wipe
 
 `make up` generates `var/dev.env` with a random `OTP_HASH_KEY` (ignored by git). The AWS credentials in `docker-compose.yml` are placeholders the SDK requires; the emulators accept any value. See `.env.example` for all variables.
 
-Local ports (bound to 127.0.0.1, overridable): REST `8780`, gRPC `8790`, worker health `8781`, DynamoDB `8700`, SQS `8724`.
+Local ports (bound to 127.0.0.1, overridable): REST `8780`, gRPC `8790`, worker `8781`, DynamoDB `8700`, SQS `8724`, Prometheus `8791`, Grafana `8730`.
 
 ### Demo output
 
@@ -204,6 +290,9 @@ Every dependency, tool and image is pinned to an exact version.
 | `buf` | 1.76.0 | Apache-2.0 |
 | `golangci-lint` | 2.15.0 | GPL-3.0 (tool only) |
 | `govulncheck` | 1.10.0 | BSD-3-Clause |
+| `github.com/prometheus/client_golang` | 1.25.0 | Apache-2.0 |
+| `prom/prometheus` | v3.16.0 | Apache-2.0 |
+| `grafana/grafana` | 13.3.2 | AGPL-3.0 (used unmodified, as a tool) |
 | `amazon/dynamodb-local` | 3.3.2 | AWS DynamoDB Local licence agreement |
 | `softwaremill/elasticmq-native` | 1.7.1 | Apache-2.0 |
 | `golang` (build image) | 1.26.11-alpine3.24 | BSD-3-Clause |
@@ -211,6 +300,5 @@ Every dependency, tool and image is pinned to an exact version.
 
 ## Roadmap
 
-- **Resilience.** Configurable faulty providers, retries with exponential backoff and jitter, a circuit breaker per provider with fallback across channels (SMS, WhatsApp, email), a token-bucket rate limiter per client and per phone number backed by DynamoDB conditional writes, graceful shutdown, Prometheus metrics, Grafana dashboards and alerts, and a measured chaos scenario.
 - **Multi-cloud and infrastructure.** A Google Cloud Pub/Sub adapter for the `MessageQueue` port selected by configuration, the worker as an SQS-triggered Lambda function reusing the same use case, Terraform modules with a locked remote state, and CI pipelines.
 - **Security and fraud detection.** OIDC authentication of API clients (JWT validation against a JWKS endpoint), and a fraud-scoring port in front of `SendOTP` with a heuristic adapter and an optional LLM adapter.
