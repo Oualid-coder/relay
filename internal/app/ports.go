@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"relay/internal/domain"
+	"relay/internal/resilience"
 )
 
 // OTPStore persists OTP requests. Every mutation is atomic and conditional so
@@ -70,6 +71,14 @@ type ChannelSender interface {
 	Channel() domain.Channel
 	Provider() string
 	Send(ctx context.Context, msg OutboundMessage) error
+}
+
+// RateLimiter enforces token-bucket limits shared by every API instance.
+type RateLimiter interface {
+	// Allow takes one token from the bucket called key, creating it full
+	// when it does not exist. When the bucket is empty it returns false and
+	// how long to wait for the next token.
+	Allow(ctx context.Context, key string, rate resilience.Rate) (allowed bool, retryAfter time.Duration, err error)
 }
 
 // Clock abstracts time so use cases are deterministic under test.

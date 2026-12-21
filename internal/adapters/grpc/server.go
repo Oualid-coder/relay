@@ -89,6 +89,9 @@ func (s *Server) toStatus(ctx context.Context, method string, err error) error {
 		errors.Is(err, domain.ErrInvalidChannel),
 		errors.Is(err, domain.ErrInvalidClientID):
 		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, domain.ErrRateLimited):
+		// The gateway translates ResourceExhausted to HTTP 429.
+		return status.Error(codes.ResourceExhausted, err.Error())
 	}
 	s.log.ErrorContext(ctx, "request failed", "method", method, "error", err)
 	return status.Error(codes.Internal, "internal error")

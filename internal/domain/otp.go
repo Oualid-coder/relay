@@ -39,16 +39,24 @@ type OTP struct {
 	DeliveredAt    time.Time
 }
 
-// NewOTP validates the inputs and builds an OTP that expires OTPTTL after now.
-func NewOTP(requestID, clientID, phone string, channel Channel, codeHash []byte, now time.Time) (*OTP, error) {
+// ValidateRequest checks the caller-supplied fields of an OTP request.
+func ValidateRequest(clientID, phone string, channel Channel) error {
 	if clientID == "" {
-		return nil, ErrInvalidClientID
+		return ErrInvalidClientID
 	}
 	if err := ValidatePhone(phone); err != nil {
-		return nil, err
+		return err
 	}
 	if !channel.Valid() {
-		return nil, ErrInvalidChannel
+		return ErrInvalidChannel
+	}
+	return nil
+}
+
+// NewOTP validates the inputs and builds an OTP that expires OTPTTL after now.
+func NewOTP(requestID, clientID, phone string, channel Channel, codeHash []byte, now time.Time) (*OTP, error) {
+	if err := ValidateRequest(clientID, phone, channel); err != nil {
+		return nil, err
 	}
 	return &OTP{
 		RequestID:      requestID,

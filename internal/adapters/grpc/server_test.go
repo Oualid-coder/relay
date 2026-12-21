@@ -4,17 +4,22 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	relayv1 "relay/api/gen/relay/v1"
+	"relay/internal/adapters/memory"
 	"relay/internal/app"
 	"relay/internal/app/apptest"
 	"relay/internal/domain"
+	"relay/internal/resilience"
 )
 
 func newTestServer() (*Server, *apptest.Store, *apptest.Queue, *apptest.Clock) {
@@ -22,7 +27,7 @@ func newTestServer() (*Server, *apptest.Store, *apptest.Queue, *apptest.Clock) {
 	store, queue := apptest.NewStore(), &apptest.Queue{}
 	clock := &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	key := []byte("unit-test-key")
-	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: apptest.Codes{Code: "123456"}, IDs: &apptest.IDs{}, HashKey: key, Metrics: app.NopMetrics{}, Log: log}
+	send := &app.SendOTP{Store: store, Queue: queue, Limiter: memory.NewRateLimiter(clock.Now), ClientRate: resilience.Rate{Burst: 100, PerSecond: 100}, PhoneRate: resilience.Rate{Burst: 3, PerSecond: 0.05}, Clock: clock, Codes: apptest.Codes{Code: "123456"}, IDs: &apptest.IDs{}, HashKey: key, Metrics: app.NopMetrics{}, Log: log}
 	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Metrics: app.NopMetrics{}, Log: log}
 	return NewServer(send, verify, log), store, queue, clock
 }
@@ -113,5 +118,31 @@ func TestInternalErrorsDoNotLeakDetails(t *testing.T) {
 	_, err := srv.SendOTP(context.Background(), &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "c"})
 	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "secret-table") {
 		t.Errorf("err = %v, want opaque Internal", err)
+	}
+}
+
+func TestRateLimitIsResourceExhaustedAndHTTP429(t *testing.T) {
+	srv, _, _, _ := newTestServer()
+	ctx := context.Background()
+	req := &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "client-a"}
+	for range 3 { // phone burst
+		if _, err := srv.SendOTP(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := srv.SendOTP(ctx, req); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("gRPC: err = %v, want ResourceExhausted", err)
+	}
+
+	// Same call through the REST gateway.
+	gateway := runtime.NewServeMux()
+	if err := relayv1.RegisterOTPServiceHandlerServer(ctx, gateway, srv); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	body := strings.NewReader(`{"phone":"+33612345678","client_id":"client-a"}`)
+	gateway.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/otp/send", body))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("REST: status = %d, want 429; body = %s", rec.Code, rec.Body)
 	}
 }

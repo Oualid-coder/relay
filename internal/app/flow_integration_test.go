@@ -65,7 +65,7 @@ func TestFullFlowAgainstEmulators(t *testing.T) {
 
 	metrics := app.NopMetrics{}
 	clock := system.Clock{}
-	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: system.CodeGenerator{}, IDs: system.IDGenerator{}, HashKey: key, Metrics: metrics, Log: log}
+	send := &app.SendOTP{Store: store, Queue: queue, Limiter: dynamodb.NewRateLimiter(ddb, name, clock.Now), ClientRate: resilience.Rate{Burst: 10, PerSecond: 1}, PhoneRate: resilience.Rate{Burst: 3, PerSecond: 0.05}, Clock: clock, Codes: system.CodeGenerator{}, IDs: system.IDGenerator{}, HashKey: key, Metrics: metrics, Log: log}
 	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Metrics: metrics, Log: log}
 	deliver := &app.DeliverOTP{
 		Store: store,

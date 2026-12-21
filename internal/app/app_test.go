@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"relay/internal/adapters/memory"
 	"relay/internal/app"
 	"relay/internal/app/apptest"
 	"relay/internal/domain"
@@ -27,6 +28,7 @@ type fixture struct {
 	queue    *apptest.Queue
 	clock    *apptest.Clock
 	metrics  *apptest.Metrics
+	limiter  *memory.RateLimiter
 	sms      *apptest.Sender
 	whatsapp *apptest.Sender
 	email    *apptest.Sender
@@ -35,6 +37,9 @@ type fixture struct {
 	verify   *app.VerifyOTP
 	worker   *app.DeliverOTP
 }
+
+// generous is a rate no test hits by accident.
+var generous = resilience.Rate{Burst: 1000, PerSecond: 1000}
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -61,7 +66,8 @@ func newFixture() *fixture {
 		Metrics:     f.metrics,
 		Log:         quiet,
 	}
-	f.send = &app.SendOTP{Store: f.store, Queue: f.queue, Clock: f.clock, Codes: apptest.Codes{Code: code}, IDs: &apptest.IDs{}, HashKey: hashKey, Metrics: f.metrics, Log: quiet}
+	f.limiter = memory.NewRateLimiter(f.clock.Now)
+	f.send = &app.SendOTP{Store: f.store, Queue: f.queue, Limiter: f.limiter, ClientRate: generous, PhoneRate: generous, Clock: f.clock, Codes: apptest.Codes{Code: code}, IDs: &apptest.IDs{}, HashKey: hashKey, Metrics: f.metrics, Log: quiet}
 	f.verify = &app.VerifyOTP{Store: f.store, Clock: f.clock, HashKey: hashKey, Metrics: f.metrics, Log: quiet}
 	f.worker = &app.DeliverOTP{Store: f.store, Dispatcher: f.dispatch, Clock: f.clock, Metrics: f.metrics, Log: quiet}
 	return f
@@ -379,5 +385,90 @@ func TestDeliverDropsExpiredAndUnknown(t *testing.T) {
 	}
 	if len(f.sms.Sent) != 0 {
 		t.Fatal("nothing must be sent")
+	}
+}
+
+func TestSendOTPRateLimitedPerClient(t *testing.T) {
+	f := newFixture()
+	f.send.ClientRate = resilience.Rate{Burst: 2, PerSecond: 1}
+	ctx := context.Background()
+	send := func(client, to string) error {
+		_, err := f.send.Execute(ctx, app.SendOTPInput{Phone: to, Channel: domain.ChannelSMS, ClientID: client})
+		return err
+	}
+
+	// Different phone numbers, same client.
+	for _, to := range []string{"+33600000001", "+33600000002"} {
+		if err := send("client-a", to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := send("client-a", "+33600000003")
+	var limited *app.RateLimitedError
+	if !errors.Is(err, domain.ErrRateLimited) || !errors.As(err, &limited) {
+		t.Fatalf("err = %v, want ErrRateLimited", err)
+	}
+	if limited.Scope != app.ScopeClient || limited.RetryAfter != time.Second {
+		t.Errorf("limited = %+v", limited)
+	}
+	if len(f.queue.Published) != 2 || f.metrics.Count("rate_limited:client") != 1 {
+		t.Errorf("published = %d, rejections = %d", len(f.queue.Published), f.metrics.Count("rate_limited:client"))
+	}
+	// Another client is not affected, and the first one recovers with time.
+	if err := send("client-b", "+33600000003"); err != nil {
+		t.Errorf("other client: %v", err)
+	}
+	f.clock.Advance(time.Second)
+	if err := send("client-a", "+33600000003"); err != nil {
+		t.Errorf("after refill: %v", err)
+	}
+}
+
+func TestSendOTPRateLimitedPerPhone(t *testing.T) {
+	f := newFixture()
+	f.send.PhoneRate = resilience.Rate{Burst: 1, PerSecond: 0.1}
+	ctx := context.Background()
+
+	// The same number targeted through two different clients.
+	if _, err := f.send.Execute(ctx, app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.send.Execute(ctx, app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-b"})
+	var limited *app.RateLimitedError
+	if !errors.As(err, &limited) || limited.Scope != app.ScopePhone {
+		t.Fatalf("err = %v, want a phone rate limit", err)
+	}
+	if f.metrics.Count("rate_limited:phone") != 1 {
+		t.Error("rejection must be counted")
+	}
+}
+
+func TestSendOTPInvalidRequestsDoNotConsumeTokens(t *testing.T) {
+	f := newFixture()
+	f.send.ClientRate = resilience.Rate{Burst: 1, PerSecond: 0.001}
+	ctx := context.Background()
+	for range 5 {
+		_, _ = f.send.Execute(ctx, app.SendOTPInput{Phone: "not-a-number", Channel: domain.ChannelSMS, ClientID: "client-a"})
+	}
+	if _, err := f.send.Execute(ctx, app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"}); err != nil {
+		t.Fatalf("the single token must still be there: %v", err)
+	}
+}
+
+type brokenLimiter struct{}
+
+func (brokenLimiter) Allow(context.Context, string, resilience.Rate) (bool, time.Duration, error) {
+	return false, 0, errors.New("limiter store down")
+}
+
+func TestSendOTPFailsClosedWhenTheLimiterIsDown(t *testing.T) {
+	f := newFixture()
+	f.send.Limiter = brokenLimiter{}
+	_, err := f.send.Execute(context.Background(), app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"})
+	if err == nil || errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("err = %v, want a technical error", err)
+	}
+	if len(f.queue.Published) != 0 {
+		t.Error("nothing must be sent when the limiter cannot answer")
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"relay/internal/adapters/system"
 	"relay/internal/app"
 	"relay/internal/config"
+	"relay/internal/resilience"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -81,14 +82,17 @@ func run() error {
 	var metrics app.Metrics = app.NopMetrics{}
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
-			Store:   store,
-			Queue:   sqs.NewQueue(sqsClient, queueURL, log),
-			Clock:   clock,
-			Codes:   system.CodeGenerator{},
-			IDs:     system.IDGenerator{},
-			HashKey: cfg.HashKey,
-			Metrics: metrics,
-			Log:     log,
+			Store:      store,
+			Queue:      sqs.NewQueue(sqsClient, queueURL, log),
+			Limiter:    dynamodb.NewRateLimiter(ddb, cfg.Table, clock.Now),
+			ClientRate: resilience.Rate{Burst: cfg.ClientRateBurst, PerSecond: cfg.ClientRatePerSecond},
+			PhoneRate:  resilience.Rate{Burst: cfg.PhoneRateBurst, PerSecond: cfg.PhoneRatePerSecond},
+			Clock:      clock,
+			Codes:      system.CodeGenerator{},
+			IDs:        system.IDGenerator{},
+			HashKey:    cfg.HashKey,
+			Metrics:    metrics,
+			Log:        log,
 		},
 		&app.VerifyOTP{Store: store, Clock: clock, HashKey: cfg.HashKey, Metrics: metrics, Log: log},
 		log,

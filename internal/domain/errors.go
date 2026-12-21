@@ -12,6 +12,7 @@ var (
 	ErrExpired         = errors.New("otp expired")
 	ErrAlreadyUsed     = errors.New("otp already used")
 	ErrTooManyAttempts = errors.New("too many verification attempts")
+	ErrRateLimited     = errors.New("rate limit exceeded")
 	// ErrDeliveryNotClaimable means another worker is delivering the OTP or
 	// it has already been delivered.
 	ErrDeliveryNotClaimable = errors.New("delivery not claimable")
