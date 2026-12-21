@@ -51,6 +51,12 @@ func (uc *VerifyOTP) verify(ctx context.Context, requestID, code string) (Verify
 		return "", fmt.Errorf("load otp: %w", err)
 	}
 
+	// An authenticated client only sees its own requests: someone else's
+	// request id looks unknown, and does not burn the owner's attempts.
+	if clientID, ok := ClientIDFrom(ctx); ok && clientID != otp.ClientID {
+		return VerifyInvalid, nil
+	}
+
 	if result, done := resultFor(otp.CheckVerifiable(uc.Clock.Now())); done {
 		return result, nil
 	}

@@ -472,3 +472,23 @@ func TestSendOTPFailsClosedWhenTheLimiterIsDown(t *testing.T) {
 		t.Error("nothing must be sent when the limiter cannot answer")
 	}
 }
+
+func TestVerifyByAnotherClientLooksUnknownAndBurnsNoAttempt(t *testing.T) {
+	f := newFixture()
+	id := f.mustSend(t)
+	owner, _ := f.store.Get(context.Background(), id)
+
+	intruder := app.WithClientID(context.Background(), owner.ClientID+"-other")
+	for range domain.MaxVerifyAttempts + 1 {
+		r, err := f.verify.Execute(intruder, id, code)
+		if err != nil || r != app.VerifyInvalid {
+			t.Fatalf("result = %s, err = %v; want invalid even with the right code", r, err)
+		}
+	}
+
+	// The owner is not locked out by the intruder's attempts.
+	r, err := f.verify.Execute(app.WithClientID(context.Background(), owner.ClientID), id, code)
+	if err != nil || r != app.VerifyOK {
+		t.Fatalf("owner: result = %s, err = %v; want ok", r, err)
+	}
+}

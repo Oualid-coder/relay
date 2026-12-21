@@ -58,10 +58,17 @@ func (s *Server) SendOTP(ctx context.Context, req *relayv1.SendOTPRequest) (*rel
 	if !ok {
 		return nil, status.Error(codes.InvalidArgument, domain.ErrInvalidChannel.Error())
 	}
+	// With authentication on, the client is the one the token was issued
+	// to: a caller cannot spend the rate limit of another client by naming
+	// it in the request body.
+	clientID := req.GetClientId()
+	if authenticated, ok := app.ClientIDFrom(ctx); ok {
+		clientID = authenticated
+	}
 	requestID, err := s.send.Execute(ctx, app.SendOTPInput{
 		Phone:    req.GetPhone(),
 		Channel:  channel,
-		ClientID: req.GetClientId(),
+		ClientID: clientID,
 	})
 	if err != nil {
 		return nil, s.toStatus(ctx, "SendOTP", err)

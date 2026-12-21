@@ -21,6 +21,7 @@ import (
 	relayv1 "relay/api/gen/relay/v1"
 	"relay/internal/adapters/dynamodb"
 	grpcadapter "relay/internal/adapters/grpc"
+	"relay/internal/adapters/oidc"
 	"relay/internal/adapters/prommetrics"
 	"relay/internal/adapters/system"
 	"relay/internal/app"
@@ -42,6 +43,9 @@ func run() error {
 		return err
 	}
 	if err := cfg.RequireHashKey(); err != nil {
+		return err
+	}
+	if err := cfg.RequireAuth(); err != nil {
 		return err
 	}
 	log := config.NewLogger("api", cfg.LogLevel)
@@ -80,7 +84,19 @@ func run() error {
 		log,
 	)
 
-	grpcServer := grpc.NewServer()
+	// Both entry points authenticate: gRPC through an interceptor, REST
+	// through a middleware (the gateway calls the service in process).
+	var grpcOptions []grpc.ServerOption
+	authenticate := func(next http.Handler) http.Handler { return next }
+	if cfg.AuthDisabled {
+		log.Warn("authentication is DISABLED: client ids are taken from the request body")
+	} else {
+		verifier := oidc.NewVerifier(context.WithoutCancel(ctx), cfg.OIDCIssuer, cfg.OIDCJWKSURL, cfg.OIDCAudience, log)
+		grpcOptions = append(grpcOptions, grpc.UnaryInterceptor(verifier.UnaryInterceptor()))
+		authenticate = verifier.Middleware
+	}
+
+	grpcServer := grpc.NewServer(grpcOptions...)
 	relayv1.RegisterOTPServiceServer(grpcServer, server)
 	healthpb.RegisterHealthServer(grpcServer, health.NewServer())
 
@@ -93,7 +109,7 @@ func run() error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.Handle("GET /metrics", metrics.Handler())
-	mux.Handle("/", gateway)
+	mux.Handle("/", authenticate(gateway))
 	httpServer := &http.Server{Addr: cfg.HTTPAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 
 	lis, err := net.Listen("tcp", cfg.GRPCAddr)
@@ -104,7 +120,8 @@ func run() error {
 	errc := make(chan error, 2)
 	go func() { errc <- grpcServer.Serve(lis) }()
 	go func() { errc <- httpServer.ListenAndServe() }()
-	log.Info("api started", "grpc_addr", cfg.GRPCAddr, "http_addr", cfg.HTTPAddr, "queue_backend", cfg.QueueBackend)
+	log.Info("api started", "grpc_addr", cfg.GRPCAddr, "http_addr", cfg.HTTPAddr, "queue_backend", cfg.QueueBackend,
+		"auth", !cfg.AuthDisabled, "oidc_issuer", cfg.OIDCIssuer)
 
 	select {
 	case err := <-errc:

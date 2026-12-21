@@ -15,10 +15,13 @@ TRIVY_IMAGE := aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5
 DYNAMODB_PORT ?= 8700
 SQS_PORT ?= 8724
 PUBSUB_PORT ?= 8785
+KEYCLOAK_PORT ?= 8740
+OIDC_ISSUER ?= http://localhost:$(KEYCLOAK_PORT)/realms/relay
 LOCAL_ENV = AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \
 	AWS_ENDPOINT_URL_DYNAMODB=http://localhost:$(DYNAMODB_PORT) \
 	AWS_ENDPOINT_URL_SQS=http://localhost:$(SQS_PORT) \
 	PUBSUB_EMULATOR_HOST=localhost:$(PUBSUB_PORT) \
+	OIDC_ISSUER=$(OIDC_ISSUER) \
 	BOOTSTRAP_LOCAL=true
 
 .DEFAULT_GOAL := help
@@ -68,6 +71,7 @@ test: ## Unit tests (no network, no Docker)
 
 .PHONY: test-integration
 test-integration: ## Integration tests against the emulators (needs `make up`)
+	set -a && . ./var/keycloak.env && set +a && \
 	$(LOCAL_ENV) go test -race -count=1 -tags integration ./...
 
 .PHONY: lint
@@ -111,6 +115,7 @@ demo-pubsub: dev-env ## Same demo with Google Cloud Pub/Sub instead of SQS (conf
 
 .PHONY: chaos
 chaos: up ## Measured failure scenario: 1000 OTPs with an SMS outage in the middle
+	set -a && . ./var/keycloak.env && set +a && \
 	$(LOCAL_ENV) go run ./cmd/chaos
 
 # --- Terraform (pinned, runs in a container against the local emulators) ---

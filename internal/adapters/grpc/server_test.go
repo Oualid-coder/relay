@@ -146,3 +146,20 @@ func TestRateLimitIsResourceExhaustedAndHTTP429(t *testing.T) {
 		t.Fatalf("REST: status = %d, want 429; body = %s", rec.Code, rec.Body)
 	}
 }
+
+func TestAuthenticatedClientOverridesTheRequestField(t *testing.T) {
+	srv, store, _, _ := newTestServer()
+	ctx := app.WithClientID(context.Background(), "tenant-alpha")
+
+	sent, err := srv.SendOTP(ctx, &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "someone-else"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otp, err := store.Get(ctx, sent.GetRequestId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otp.ClientID != "tenant-alpha" {
+		t.Errorf("client id = %q, want the authenticated one", otp.ClientID)
+	}
+}

@@ -89,3 +89,36 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthConfiguration(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(name string) string { return values[name] }
+	}
+
+	// Neither configured nor disabled: the API must refuse to start.
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RequireAuth() == nil {
+		t.Error("an API without OIDC_ISSUER and without AUTH_DISABLED must not start")
+	}
+
+	cfg, _ = Load(env(map[string]string{"AUTH_DISABLED": "true"}))
+	if err := cfg.RequireAuth(); err != nil {
+		t.Errorf("explicitly disabled: %v", err)
+	}
+
+	cfg, _ = Load(env(map[string]string{"OIDC_ISSUER": "https://idp.test/realms/relay/"}))
+	if err := cfg.RequireAuth(); err != nil {
+		t.Errorf("configured: %v", err)
+	}
+	if cfg.OIDCJWKSURL != "https://idp.test/realms/relay/protocol/openid-connect/certs" || cfg.OIDCAudience != "relay-api" {
+		t.Errorf("defaults: jwks = %q, audience = %q", cfg.OIDCJWKSURL, cfg.OIDCAudience)
+	}
+
+	cfg, _ = Load(env(map[string]string{"OIDC_ISSUER": "https://idp.test/realms/relay", "OIDC_JWKS_URL": "http://keycloak:8080/certs"}))
+	if cfg.OIDCJWKSURL != "http://keycloak:8080/certs" {
+		t.Errorf("explicit jwks url ignored: %q", cfg.OIDCJWKSURL)
+	}
+}

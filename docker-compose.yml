@@ -60,6 +60,11 @@ services:
     env_file: var/dev.env
     environment:
       <<: *aws-env
+      # Tokens are issued for the host-visible URL; the keys are fetched over
+      # the compose network.
+      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8740}/realms/relay
+      OIDC_JWKS_URL: http://keycloak:8080/realms/relay/protocol/openid-connect/certs
+      OIDC_AUDIENCE: relay-api
     ports:
       - "127.0.0.1:${API_HTTP_PORT:-8780}:8080"
       - "127.0.0.1:${API_GRPC_PORT:-8790}:9090"
@@ -67,6 +72,7 @@ services:
       dynamodb: { condition: service_healthy }
       elasticmq: { condition: service_healthy }
       pubsub: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/healthz || exit 1"]
       interval: 3s

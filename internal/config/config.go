@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -38,6 +39,12 @@ type Config struct {
 	SendTimeout             time.Duration
 	BreakerFailureThreshold int
 	BreakerCooldown         time.Duration
+
+	// Authentication (API): JWT access tokens from an OIDC provider.
+	AuthDisabled bool
+	OIDCIssuer   string
+	OIDCJWKSURL  string
+	OIDCAudience string
 
 	// Rate limits (API): token buckets per client id and per phone number.
 	ClientRateBurst     int
@@ -79,10 +86,19 @@ func Load(getenv func(string) string) (Config, error) {
 		BreakerFailureThreshold: l.integer("BREAKER_FAILURE_THRESHOLD", 5),
 		BreakerCooldown:         l.duration("BREAKER_COOLDOWN", 10*time.Second),
 
+		AuthDisabled: l.boolean("AUTH_DISABLED", false),
+		OIDCIssuer:   l.str("OIDC_ISSUER", ""),
+		OIDCJWKSURL:  l.str("OIDC_JWKS_URL", ""),
+		OIDCAudience: l.str("OIDC_AUDIENCE", "relay-api"),
+
 		ClientRateBurst:     l.integer("RATE_LIMIT_CLIENT_BURST", 60),
 		ClientRatePerSecond: l.float("RATE_LIMIT_CLIENT_PER_SECOND", 5),
 		PhoneRateBurst:      l.integer("RATE_LIMIT_PHONE_BURST", 3),
 		PhoneRatePerSecond:  l.float("RATE_LIMIT_PHONE_PER_SECOND", 0.05),
+	}
+	if cfg.OIDCJWKSURL == "" && cfg.OIDCIssuer != "" {
+		// Keycloak's layout, which is also where discovery would point.
+		cfg.OIDCJWKSURL = strings.TrimSuffix(cfg.OIDCIssuer, "/") + "/protocol/openid-connect/certs"
 	}
 	if cfg.QueueBackend != BackendSQS && cfg.QueueBackend != BackendPubSub {
 		l.fail("QUEUE_BACKEND", fmt.Errorf("must be %q or %q", BackendSQS, BackendPubSub))
@@ -128,6 +144,15 @@ func Load(getenv func(string) string) (Config, error) {
 func (c Config) RequireHashKey() error {
 	if len(c.HashKey) == 0 {
 		return errors.New("OTP_HASH_KEY is required")
+	}
+	return nil
+}
+
+// RequireAuth fails when authentication is neither configured nor
+// explicitly disabled: the API never runs open by accident.
+func (c Config) RequireAuth() error {
+	if !c.AuthDisabled && c.OIDCIssuer == "" {
+		return errors.New("OIDC_ISSUER is required (or set AUTH_DISABLED=true for local development)")
 	}
 	return nil
 }

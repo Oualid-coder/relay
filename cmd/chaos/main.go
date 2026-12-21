@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -32,6 +33,7 @@ type options struct {
 	total        int
 	perSecond    int
 	clients      int
+	tokenURL     string
 	outageFrom   float64
 	outageTo     float64
 	apiURL       string
@@ -44,7 +46,8 @@ func main() {
 	var o options
 	flag.IntVar(&o.total, "n", 1000, "number of OTPs to send")
 	flag.IntVar(&o.perSecond, "rate", 25, "OTPs sent per second")
-	flag.IntVar(&o.clients, "clients", 20, "number of client ids the load is spread over")
+	flag.IntVar(&o.clients, "clients", len(tenants), "number of TEST tenants the load is spread over (1 to 5)")
+	flag.StringVar(&o.tokenURL, "token-url", "http://localhost:8740/realms/relay/protocol/openid-connect/token", "OIDC token endpoint")
 	flag.Float64Var(&o.outageFrom, "outage-from", 0.3, "fraction of the run at which the SMS provider goes down")
 	flag.Float64Var(&o.outageTo, "outage-to", 0.7, "fraction of the run at which the SMS provider comes back")
 	flag.StringVar(&o.apiURL, "api", "http://localhost:8780", "base URL of the REST API")
@@ -61,6 +64,37 @@ func main() {
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
 
+// tenants are the TEST clients of the local Keycloak realm. Their secrets
+// are read from TEST_SECRET_TENANT_<NAME> (var/keycloak.env).
+var tenants = []string{"alpha", "bravo", "charlie", "delta", "echo"}
+
+// accessToken gets a token for a tenant with the client_credentials grant.
+// A token lives five minutes, longer than a run.
+func accessToken(ctx context.Context, tokenURL, tenant string) (string, error) {
+	secret := os.Getenv("TEST_SECRET_TENANT_" + strings.ToUpper(tenant))
+	if secret == "" {
+		return "", fmt.Errorf("TEST_SECRET_TENANT_%s is not set (run through `make chaos`)", strings.ToUpper(tenant))
+	}
+	form := url.Values{"grant_type": {"client_credentials"}, "client_id": {"tenant-" + tenant}, "client_secret": {secret}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil || res.StatusCode != http.StatusOK || out.AccessToken == "" {
+		return "", fmt.Errorf("token endpoint answered HTTP %d for tenant-%s", res.StatusCode, tenant)
+	}
+	return out.AccessToken, nil
+}
+
 // baseline is the everyday imperfection of the fake providers during the run.
 var baseline = map[string]string{
 	"sms":      `{"latency":20000000,"error_rate":0.02}`,
@@ -69,11 +103,17 @@ var baseline = map[string]string{
 }
 
 func run(ctx context.Context, o options) error {
-	runID, err := randomDigits(6)
-	if err != nil {
-		return err
+	if o.clients < 1 || o.clients > len(tenants) {
+		return fmt.Errorf("-clients must be between 1 and %d", len(tenants))
 	}
-	clientPrefix := "chaos-" + runID + "-"
+	tokens := make([]string, o.clients)
+	for i := range tokens {
+		token, err := accessToken(ctx, o.tokenURL, tenants[i])
+		if err != nil {
+			return fmt.Errorf("identity provider not reachable, run `make up` first: %w", err)
+		}
+		tokens[i] = token
+	}
 
 	for channel, faults := range baseline {
 		if err := setFaults(ctx, o.workerURL, channel, faults); err != nil {
@@ -92,7 +132,7 @@ func run(ctx context.Context, o options) error {
 		return err
 	}
 
-	fmt.Printf("Scenario: %d OTPs at %d/s over %d clients, preferred channel SMS.\n", o.total, o.perSecond, o.clients)
+	fmt.Printf("Scenario: %d OTPs at %d/s over %d authenticated clients, preferred channel SMS.\n", o.total, o.perSecond, o.clients)
 	fmt.Printf("Baseline faults: SMS 20ms + 2%% errors, WhatsApp 30ms + 2%% errors, email 50ms.\n")
 	fmt.Printf("SMS provider DOWN from request %d to request %d.\n\n", int(float64(o.total)*o.outageFrom)+1, int(float64(o.total)*o.outageTo))
 
@@ -127,8 +167,7 @@ func run(ctx context.Context, o options) error {
 		if err != nil {
 			return err
 		}
-		client := clientPrefix + fmt.Sprintf("%02d", i%o.clients)
-		id, status, err := sendOTP(ctx, o.apiURL, "+999"+digits, client)
+		id, status, err := sendOTP(ctx, o.apiURL, "+999"+digits, tokens[i%o.clients])
 		switch {
 		case err != nil:
 			failed++
@@ -153,7 +192,7 @@ func run(ctx context.Context, o options) error {
 	var result tally
 	deadline := time.Now().Add(o.drainTimeout)
 	for {
-		if result, err = count(ctx, ddb, o.table, clientPrefix); err != nil {
+		if result, err = count(ctx, ddb, o.table, accepted); err != nil {
 			return err
 		}
 		if result.delivered() >= len(accepted) || time.Now().After(deadline) {
@@ -241,13 +280,14 @@ func setFaults(ctx context.Context, workerURL, channel, faults string) error {
 	return nil
 }
 
-func sendOTP(ctx context.Context, apiURL, phone, client string) (requestID string, status int, err error) {
-	body, _ := json.Marshal(map[string]string{"phone": phone, "channel_preference": "CHANNEL_SMS", "client_id": client})
+func sendOTP(ctx context.Context, apiURL, phone, token string) (requestID string, status int, err error) {
+	body, _ := json.Marshal(map[string]string{"phone": phone, "channel_preference": "CHANNEL_SMS"})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL+"/v1/otp/send", bytes.NewReader(body))
 	if err != nil {
 		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := httpClient.Do(req)
 	if err != nil {
 		return "", 0, err
@@ -280,16 +320,19 @@ func (t tally) delivered() int {
 
 // count scans the OTPs of this run. A scan is fine for a test tool; the
 // service itself never scans.
-func count(ctx context.Context, ddb *dynamodb.Client, table, clientPrefix string) (tally, error) {
+func count(ctx context.Context, ddb *dynamodb.Client, table string, requestIDs []string) (tally, error) {
 	t := tally{via: map[string]int{}}
+	mine := make(map[string]bool, len(requestIDs))
+	for _, id := range requestIDs {
+		mine["OTP#"+id] = true
+	}
 	paginator := dynamodb.NewScanPaginator(ddb, &dynamodb.ScanInput{
 		TableName:        &table,
 		ConsistentRead:   aws.Bool(true),
-		FilterExpression: aws.String("sk = :meta AND begins_with(client_id, :prefix) AND delivery_status = :sent"),
+		FilterExpression: aws.String("sk = :meta AND delivery_status = :sent"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":meta":   &types.AttributeValueMemberS{Value: "META"},
-			":prefix": &types.AttributeValueMemberS{Value: clientPrefix},
-			":sent":   &types.AttributeValueMemberS{Value: "sent"},
+			":meta": &types.AttributeValueMemberS{Value: "META"},
+			":sent": &types.AttributeValueMemberS{Value: "sent"},
 		},
 	})
 	for paginator.HasMorePages() {
@@ -298,6 +341,9 @@ func count(ctx context.Context, ddb *dynamodb.Client, table, clientPrefix string
 			return t, fmt.Errorf("scan: %w", err)
 		}
 		for _, item := range page.Items {
+			if !mine[stringAttr(item, "pk")] {
+				continue
+			}
 			t.via[stringAttr(item, "delivered_via")]++
 			created, err1 := time.Parse(time.RFC3339Nano, stringAttr(item, "created_at"))
 			delivered, err2 := time.Parse(time.RFC3339Nano, stringAttr(item, "delivered_at"))
