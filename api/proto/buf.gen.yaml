@@ -1,0 +1,14 @@
+version: v2
+# Plugins are local binaries installed at pinned versions by `make tools`.
+plugins:
+  - local: protoc-gen-go
+    out: ../gen
+    opt: paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: ../gen
+    opt: paths=source_relative
+  - local: protoc-gen-grpc-gateway
+    out: ../gen
+    opt:
+      - paths=source_relative
+      - grpc_api_configuration=relay/v1/otp.gateway.yaml

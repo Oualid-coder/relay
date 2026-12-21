@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package relay.v1;
+
+option go_package = "relay/api/gen/relay/v1;relayv1";
+
+// OTPService sends and verifies one-time passwords.
+service OTPService {
+  // SendOTP queues the delivery of a new code and returns immediately.
+  rpc SendOTP(SendOTPRequest) returns (SendOTPResponse);
+  // VerifyOTP checks a code. Business outcomes are reported in the response.
+  rpc VerifyOTP(VerifyOTPRequest) returns (VerifyOTPResponse);
+}
+
+// Channel is a delivery channel.
+enum Channel {
+  // Lets the server choose (SMS).
+  CHANNEL_UNSPECIFIED = 0;
+  CHANNEL_SMS = 1;
+  CHANNEL_WHATSAPP = 2;
+  CHANNEL_EMAIL = 3;
+}
+
+// VerifyResult is the outcome of a verification.
+enum VerifyResult {
+  VERIFY_RESULT_UNSPECIFIED = 0;
+  VERIFY_RESULT_OK = 1;
+  VERIFY_RESULT_EXPIRED = 2;
+  VERIFY_RESULT_INVALID = 3;
+  VERIFY_RESULT_TOO_MANY_ATTEMPTS = 4;
+}
+
+message SendOTPRequest {
+  // Recipient phone number in E.164 format, e.g. +14155550100.
+  string phone = 1;
+  Channel channel_preference = 2;
+  // Identifier of the calling application.
+  string client_id = 3;
+}
+
+message SendOTPResponse {
+  string request_id = 1;
+}
+
+message VerifyOTPRequest {
+  string request_id = 1;
+  string code = 2;
+}
+
+message VerifyOTPResponse {
+  VerifyResult result = 1;
+}

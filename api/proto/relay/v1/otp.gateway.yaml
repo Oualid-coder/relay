@@ -1,0 +1,12 @@
+# REST mapping for the gateway, kept out of the .proto so the API definition
+# has no third-party proto dependency.
+type: google.api.Service
+config_version: 3
+http:
+  rules:
+    - selector: relay.v1.OTPService.SendOTP
+      post: /v1/otp/send
+      body: "*"
+    - selector: relay.v1.OTPService.VerifyOTP
+      post: /v1/otp/verify
+      body: "*"
