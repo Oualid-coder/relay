@@ -18,6 +18,7 @@ import (
 
 	"relay/internal/adapters/dynamodb"
 	"relay/internal/adapters/fakesender"
+	"relay/internal/adapters/prommetrics"
 	"relay/internal/adapters/sqs"
 	"relay/internal/adapters/system"
 	"relay/internal/app"
@@ -72,7 +73,7 @@ func run() error {
 		senders = append(senders, sender)
 	}
 
-	var metrics app.Metrics = app.NopMetrics{}
+	metrics := prommetrics.New()
 	clock := system.Clock{}
 	deliver := &app.DeliverOTP{
 		Store: dynamodb.NewStore(ddb, cfg.Table),
@@ -98,6 +99,7 @@ func run() error {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.Handle("GET /metrics", metrics.Handler())
 	// Fault injection for the fake providers (see fakesender.AdminHandler).
 	mux.Handle("/admin/", http.StripPrefix("/admin", fakes.AdminHandler()))
 	httpServer := &http.Server{Addr: cfg.WorkerHTTPAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}

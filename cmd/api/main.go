@@ -24,6 +24,7 @@ import (
 	relayv1 "relay/api/gen/relay/v1"
 	"relay/internal/adapters/dynamodb"
 	grpcadapter "relay/internal/adapters/grpc"
+	"relay/internal/adapters/prommetrics"
 	"relay/internal/adapters/sqs"
 	"relay/internal/adapters/system"
 	"relay/internal/app"
@@ -77,7 +78,7 @@ func run() error {
 
 	store := dynamodb.NewStore(ddb, cfg.Table)
 	clock := system.Clock{}
-	var metrics app.Metrics = app.NopMetrics{}
+	metrics := prommetrics.New()
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
 			Store:      store,
@@ -108,6 +109,7 @@ func run() error {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.Handle("GET /metrics", metrics.Handler())
 	mux.Handle("/", gateway)
 	httpServer := &http.Server{Addr: cfg.HTTPAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 

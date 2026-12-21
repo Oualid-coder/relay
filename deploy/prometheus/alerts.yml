@@ -1,0 +1,42 @@
+groups:
+  - name: relay
+    rules:
+      - alert: ProviderCircuitBreakerOpen
+        # relay_breaker_state: 0 closed, 1 open, 2 half-open
+        expr: max by (provider) (relay_breaker_state) == 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.provider }}"
+          description: "Traffic for {{ $labels.provider }} is falling back to the next channel."
+
+      - alert: ProviderHighFailureRate
+        expr: |
+          sum by (provider) (rate(relay_send_attempts_total{outcome="transient_error"}[2m]))
+            /
+          sum by (provider) (rate(relay_send_attempts_total[2m]))
+            > 0.2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 20% of calls to {{ $labels.provider }} are failing"
+
+      - alert: DeliveriesFailingOnEveryChannel
+        expr: increase(relay_delivery_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Some OTPs could not be delivered on any channel"
+          description: "The messages stay queued and are retried, but users are waiting."
+
+      - alert: RateLimiterRejectionsSpike
+        expr: sum by (scope) (rate(relay_rate_limited_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Sustained rate-limit rejections ({{ $labels.scope }})"
+          description: "Possible abuse or a misconfigured client."

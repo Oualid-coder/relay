@@ -93,13 +93,14 @@ func (uc *DeliverOTP) Handle(ctx context.Context, msg DeliveryMessage) error {
 		return fmt.Errorf("deliver: %w", sendErr)
 	}
 
-	if err := uc.Store.MarkDelivered(cleanupCtx, msg.RequestID, via, uc.Clock.Now()); err != nil {
+	deliveredAt := uc.Clock.Now()
+	if err := uc.Store.MarkDelivered(cleanupCtx, msg.RequestID, via, deliveredAt); err != nil {
 		// The code was sent but not recorded. The message stays queued and
 		// is retried once the lease expires; the provider deduplicates on
 		// the idempotency key.
 		return fmt.Errorf("mark delivered: %w", err)
 	}
-	uc.Metrics.Delivered(via)
+	uc.Metrics.Delivered(via, deliveredAt.Sub(otp.CreatedAt))
 	log.InfoContext(ctx, "otp delivered", "channel", string(via), "preferred", string(msg.Channel))
 	return nil
 }

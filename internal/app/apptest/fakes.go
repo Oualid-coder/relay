@@ -287,7 +287,7 @@ func (m *Metrics) BreakerState(provider string, state resilience.State) {
 }
 
 // Delivered implements app.Metrics.
-func (m *Metrics) Delivered(c domain.Channel) { m.inc("delivered:" + string(c)) }
+func (m *Metrics) Delivered(c domain.Channel, _ time.Duration) { m.inc("delivered:" + string(c)) }
 
 // DeliveryFailed implements app.Metrics.
 func (m *Metrics) DeliveryFailed() { m.inc("delivery_failed") }

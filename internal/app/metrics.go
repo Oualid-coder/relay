@@ -48,8 +48,9 @@ type Metrics interface {
 	BreakerRejected(provider string)
 	// BreakerState reports the new state of a provider's breaker.
 	BreakerState(provider string, state resilience.State)
-	// Delivered counts an OTP delivered, by the channel that worked.
-	Delivered(channel domain.Channel)
+	// Delivered counts an OTP delivered, by the channel that worked, and
+	// how long after the request it happened.
+	Delivered(channel domain.Channel, sinceRequest time.Duration)
 	// DeliveryFailed counts a message for which every channel failed.
 	DeliveryFailed()
 }
@@ -82,7 +83,7 @@ func (NopMetrics) BreakerRejected(string) {}
 func (NopMetrics) BreakerState(string, resilience.State) {}
 
 // Delivered implements Metrics.
-func (NopMetrics) Delivered(domain.Channel) {}
+func (NopMetrics) Delivered(domain.Channel, time.Duration) {}
 
 // DeliveryFailed implements Metrics.
 func (NopMetrics) DeliveryFailed() {}

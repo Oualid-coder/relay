@@ -37,6 +37,7 @@ services:
     build: .
     image: relay:dev
     command: ["api"]
+    stop_grace_period: 20s
     env_file: var/dev.env
     environment:
       <<: *aws-env
@@ -55,6 +56,8 @@ services:
   worker:
     image: relay:dev
     command: ["worker"]
+    # Longer than SHUTDOWN_GRACE (10s) so in-flight deliveries can drain.
+    stop_grace_period: 20s
     environment:
       <<: *aws-env
     ports:
@@ -66,3 +69,44 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-8791}:9090"
+    depends_on:
+      api: { condition: service_healthy }
+      worker: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:9090/-/ready || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      # Read-only anonymous access, no login and no password to manage:
+      # the port is only bound to 127.0.0.1.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/relay.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-8730}:3000"
+    depends_on:
+      prometheus: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:3000/api/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
