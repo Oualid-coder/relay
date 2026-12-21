@@ -80,3 +80,7 @@ run-worker: ## Run the worker on the host against the emulators
 .PHONY: demo
 demo: up ## Start everything, send an OTP over REST and verify it
 	./scripts/demo.sh
+
+.PHONY: chaos
+chaos: up ## Measured failure scenario: 1000 OTPs with an SMS outage in the middle
+	$(LOCAL_ENV) go run ./cmd/chaos
