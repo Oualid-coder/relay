@@ -1,0 +1,117 @@
+package grpc
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	relayv1 "relay/api/gen/relay/v1"
+	"relay/internal/app"
+	"relay/internal/app/apptest"
+	"relay/internal/domain"
+)
+
+func newTestServer() (*Server, *apptest.Store, *apptest.Queue, *apptest.Clock) {
+	log := slog.New(slog.DiscardHandler)
+	store, queue := apptest.NewStore(), &apptest.Queue{}
+	clock := &apptest.Clock{T: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	key := []byte("unit-test-key")
+	send := &app.SendOTP{Store: store, Queue: queue, Clock: clock, Codes: apptest.Codes{Code: "123456"}, IDs: &apptest.IDs{}, HashKey: key, Log: log}
+	verify := &app.VerifyOTP{Store: store, Clock: clock, HashKey: key, Log: log}
+	return NewServer(send, verify, log), store, queue, clock
+}
+
+func TestSendThenVerify(t *testing.T) {
+	srv, _, queue, _ := newTestServer()
+	ctx := context.Background()
+
+	sent, err := srv.SendOTP(ctx, &relayv1.SendOTPRequest{Phone: "+33612345678", ChannelPreference: relayv1.Channel_CHANNEL_WHATSAPP, ClientId: "client-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent.GetRequestId() == "" {
+		t.Fatal("empty request id")
+	}
+	if got := queue.Published[0].Channel; got != domain.ChannelWhatsApp {
+		t.Errorf("queued channel = %s", got)
+	}
+
+	steps := []struct {
+		code string
+		want relayv1.VerifyResult
+	}{
+		{"000000", relayv1.VerifyResult_VERIFY_RESULT_INVALID},
+		{"123456", relayv1.VerifyResult_VERIFY_RESULT_OK},
+		{"123456", relayv1.VerifyResult_VERIFY_RESULT_INVALID}, // single use
+	}
+	for _, s := range steps {
+		res, err := srv.VerifyOTP(ctx, &relayv1.VerifyOTPRequest{RequestId: sent.GetRequestId(), Code: s.code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.GetResult() != s.want {
+			t.Errorf("verify(%s) = %s, want %s", s.code, res.GetResult(), s.want)
+		}
+	}
+}
+
+func TestVerifyExpiredAndBlocked(t *testing.T) {
+	srv, _, _, clock := newTestServer()
+	ctx := context.Background()
+	send := func() string {
+		res, err := srv.SendOTP(ctx, &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "client-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.GetRequestId()
+	}
+
+	blocked := send()
+	for range 5 {
+		_, _ = srv.VerifyOTP(ctx, &relayv1.VerifyOTPRequest{RequestId: blocked, Code: "000000"})
+	}
+	res, _ := srv.VerifyOTP(ctx, &relayv1.VerifyOTPRequest{RequestId: blocked, Code: "123456"})
+	if res.GetResult() != relayv1.VerifyResult_VERIFY_RESULT_TOO_MANY_ATTEMPTS {
+		t.Errorf("blocked = %s", res.GetResult())
+	}
+
+	expired := send()
+	clock.Advance(10 * time.Minute)
+	res, _ = srv.VerifyOTP(ctx, &relayv1.VerifyOTPRequest{RequestId: expired, Code: "123456"})
+	if res.GetResult() != relayv1.VerifyResult_VERIFY_RESULT_EXPIRED {
+		t.Errorf("expired = %s", res.GetResult())
+	}
+}
+
+func TestInvalidArguments(t *testing.T) {
+	srv, _, _, _ := newTestServer()
+	ctx := context.Background()
+	cases := []*relayv1.SendOTPRequest{
+		{Phone: "0612345678", ClientId: "c"},
+		{Phone: "+33612345678"},
+		{Phone: "+33612345678", ClientId: "c", ChannelPreference: relayv1.Channel(42)},
+	}
+	for _, req := range cases {
+		if _, err := srv.SendOTP(ctx, req); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("SendOTP(%v) = %v, want InvalidArgument", req, err)
+		}
+	}
+	if _, err := srv.VerifyOTP(ctx, &relayv1.VerifyOTPRequest{Code: "123456"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("VerifyOTP without request id = %v", err)
+	}
+}
+
+func TestInternalErrorsDoNotLeakDetails(t *testing.T) {
+	srv, store, _, _ := newTestServer()
+	store.Err = errors.New("dynamodb: secret-table unreachable")
+	_, err := srv.SendOTP(context.Background(), &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "c"})
+	if status.Code(err) != codes.Internal || strings.Contains(err.Error(), "secret-table") {
+		t.Errorf("err = %v, want opaque Internal", err)
+	}
+}

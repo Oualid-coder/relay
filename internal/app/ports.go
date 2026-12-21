@@ -17,8 +17,8 @@ type OTPStore interface {
 	// Get returns the OTP or domain.ErrOTPNotFound.
 	Get(ctx context.Context, requestID string) (*domain.OTP, error)
 	// IncrementAttempts atomically consumes one verification attempt. It
-	// returns domain.ErrTooManyAttempts when max attempts are already used.
-	IncrementAttempts(ctx context.Context, requestID string, max int) error
+	// returns domain.ErrTooManyAttempts when limit attempts are already used.
+	IncrementAttempts(ctx context.Context, requestID string, limit int) error
 	// MarkUsed atomically flags the OTP as used. It returns
 	// domain.ErrAlreadyUsed if it was used before.
 	MarkUsed(ctx context.Context, requestID string) error
