@@ -10,6 +10,10 @@ x-aws-env: &aws-env
   AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
   AWS_ENDPOINT_URL_SQS: http://elasticmq:9324
   BOOTSTRAP_LOCAL: "true"
+  # sqs (default) or pubsub: `make demo-pubsub` runs the same stack on Pub/Sub.
+  QUEUE_BACKEND: ${QUEUE_BACKEND:-sqs}
+  PUBSUB_EMULATOR_HOST: pubsub:8085
+  PUBSUB_PROJECT: relay-local
 
 services:
   dynamodb:
@@ -33,6 +37,21 @@ services:
       timeout: 3s
       retries: 20
 
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1-emulators
+    # The emulator is started directly instead of through the gcloud wrapper,
+    # whose bundled Python crashes with "Illegal instruction" under some ARM
+    # virtual machines.
+    entrypoint: ["/google-cloud-sdk/platform/pubsub-emulator/bin/cloud-pubsub-emulator"]
+    command: ["--host=0.0.0.0", "--port=8085"]
+    ports:
+      - "127.0.0.1:${PUBSUB_PORT:-8785}:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8085 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
   api:
     build: .
     image: relay:dev
@@ -47,6 +66,7 @@ services:
     depends_on:
       dynamodb: { condition: service_healthy }
       elasticmq: { condition: service_healthy }
+      pubsub: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/healthz || exit 1"]
       interval: 3s

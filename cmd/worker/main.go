@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,18 +11,11 @@ import (
 	"syscall"
 	"time"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	awsdynamodb "github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	awssqs "github.com/aws/aws-sdk-go-v2/service/sqs"
-
-	"relay/internal/adapters/dynamodb"
 	"relay/internal/adapters/fakesender"
 	"relay/internal/adapters/prommetrics"
-	"relay/internal/adapters/sqs"
-	"relay/internal/adapters/system"
 	"relay/internal/app"
 	"relay/internal/config"
-	"relay/internal/resilience"
+	"relay/internal/wire"
 )
 
 func main() {
@@ -44,25 +36,15 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
-	if err != nil {
-		return fmt.Errorf("load aws config: %w", err)
-	}
-	ddb := awsdynamodb.NewFromConfig(awsCfg)
-	sqsClient := awssqs.NewFromConfig(awsCfg)
-
-	var queueURL string
-	if cfg.BootstrapLocal {
-		if err := dynamodb.EnsureTable(ctx, ddb, cfg.Table); err != nil {
-			return err
-		}
-		queueURL, err = sqs.EnsureQueue(ctx, sqsClient, cfg.QueueName)
-	} else {
-		queueURL, err = sqs.ResolveURL(ctx, sqsClient, cfg.QueueName)
-	}
+	store, _, err := wire.Store(ctx, cfg)
 	if err != nil {
 		return err
 	}
+	queue, closeQueue, err := wire.Queue(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeQueue()
 
 	fakes, err := fakesender.NewSet(os.Getenv, log)
 	if err != nil {
@@ -72,28 +54,8 @@ func run() error {
 	for _, sender := range fakes {
 		senders = append(senders, sender)
 	}
-
 	metrics := prommetrics.New()
-	clock := system.Clock{}
-	deliver := &app.DeliverOTP{
-		Store: dynamodb.NewStore(ddb, cfg.Table),
-		Dispatcher: &app.Dispatcher{
-			Routes: app.NewRoutes(senders, resilience.BreakerConfig{
-				FailureThreshold: cfg.BreakerFailureThreshold,
-				Cooldown:         cfg.BreakerCooldown,
-			}, metrics, log),
-			MaxAttempts: cfg.SendMaxAttempts,
-			Backoff:     resilience.Backoff{Base: cfg.SendBackoffBase, Max: cfg.SendBackoffMax},
-			SendTimeout: cfg.SendTimeout,
-			Clock:       clock,
-			Metrics:     metrics,
-			Log:         log,
-		},
-		Clock:   clock,
-		Metrics: metrics,
-		Log:     log,
-	}
-	queue := sqs.NewQueue(sqsClient, queueURL, cfg.ShutdownGrace, log)
+	deliver := wire.Deliverer(cfg, store, senders, metrics, log)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -107,7 +69,7 @@ func run() error {
 	errc := make(chan error, 2)
 	go func() { errc <- httpServer.ListenAndServe() }()
 	go func() { errc <- queue.Consume(ctx, deliver.Handle) }()
-	log.Info("worker started", "queue", cfg.QueueName, "http_addr", cfg.WorkerHTTPAddr)
+	log.Info("worker started", "queue_backend", cfg.QueueBackend, "http_addr", cfg.WorkerHTTPAddr)
 
 	// Consume returns once ctx is cancelled and the in-flight messages are
 	// finished or handed back to the queue; an HTTP server error ends the

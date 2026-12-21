@@ -13,9 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	awsdynamodb "github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	awssqs "github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -25,11 +22,11 @@ import (
 	"relay/internal/adapters/dynamodb"
 	grpcadapter "relay/internal/adapters/grpc"
 	"relay/internal/adapters/prommetrics"
-	"relay/internal/adapters/sqs"
 	"relay/internal/adapters/system"
 	"relay/internal/app"
 	"relay/internal/config"
 	"relay/internal/resilience"
+	"relay/internal/wire"
 )
 
 func main() {
@@ -53,36 +50,22 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The AWS SDK reads region, credentials and the optional
-	// AWS_ENDPOINT_URL_* overrides from the environment, so the same binary
-	// targets the local emulators or real AWS.
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
-	if err != nil {
-		return fmt.Errorf("load aws config: %w", err)
-	}
-	ddb := awsdynamodb.NewFromConfig(awsCfg)
-	sqsClient := awssqs.NewFromConfig(awsCfg)
-
-	var queueURL string
-	if cfg.BootstrapLocal {
-		if err := dynamodb.EnsureTable(ctx, ddb, cfg.Table); err != nil {
-			return err
-		}
-		queueURL, err = sqs.EnsureQueue(ctx, sqsClient, cfg.QueueName)
-	} else {
-		queueURL, err = sqs.ResolveURL(ctx, sqsClient, cfg.QueueName)
-	}
+	store, ddb, err := wire.Store(ctx, cfg)
 	if err != nil {
 		return err
 	}
+	queue, closeQueue, err := wire.Queue(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer closeQueue()
 
-	store := dynamodb.NewStore(ddb, cfg.Table)
 	clock := system.Clock{}
 	metrics := prommetrics.New()
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
 			Store:      store,
-			Queue:      sqs.NewQueue(sqsClient, queueURL, cfg.ShutdownGrace, log),
+			Queue:      queue,
 			Limiter:    dynamodb.NewRateLimiter(ddb, cfg.Table, clock.Now),
 			ClientRate: resilience.Rate{Burst: cfg.ClientRateBurst, PerSecond: cfg.ClientRatePerSecond},
 			PhoneRate:  resilience.Rate{Burst: cfg.PhoneRateBurst, PerSecond: cfg.PhoneRatePerSecond},
@@ -121,7 +104,7 @@ func run() error {
 	errc := make(chan error, 2)
 	go func() { errc <- grpcServer.Serve(lis) }()
 	go func() { errc <- httpServer.ListenAndServe() }()
-	log.Info("api started", "grpc_addr", cfg.GRPCAddr, "http_addr", cfg.HTTPAddr)
+	log.Info("api started", "grpc_addr", cfg.GRPCAddr, "http_addr", cfg.HTTPAddr, "queue_backend", cfg.QueueBackend)
 
 	select {
 	case err := <-errc:

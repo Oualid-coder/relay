@@ -14,14 +14,20 @@ import (
 // Config is the configuration shared by the binaries.
 type Config struct {
 	// HashKey is the secret used to HMAC codes. Only the API needs it.
-	HashKey        []byte
-	Table          string
-	QueueName      string
-	BootstrapLocal bool
-	GRPCAddr       string
-	HTTPAddr       string
-	WorkerHTTPAddr string
-	LogLevel       slog.Level
+	HashKey   []byte
+	Table     string
+	QueueName string
+	// QueueBackend selects the MessageQueue adapter: BackendSQS or
+	// BackendPubSub.
+	QueueBackend       string
+	PubSubProject      string
+	PubSubTopic        string
+	PubSubSubscription string
+	BootstrapLocal     bool
+	GRPCAddr           string
+	HTTPAddr           string
+	WorkerHTTPAddr     string
+	LogLevel           slog.Level
 	// ShutdownGrace is how long in-flight work may take after a stop signal.
 	ShutdownGrace time.Duration
 
@@ -40,14 +46,26 @@ type Config struct {
 	PhoneRatePerSecond  float64
 }
 
+// Queue backends.
+const (
+	BackendSQS    = "sqs"
+	BackendPubSub = "pubsub"
+)
+
 const minHashKeyBytes = 32
 
 // Load reads the configuration using getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
 	l := loader{getenv: getenv}
 	cfg := Config{
-		Table:          l.str("DYNAMODB_TABLE", "relay"),
-		QueueName:      l.str("SQS_QUEUE_NAME", "relay-deliveries"),
+		Table:        l.str("DYNAMODB_TABLE", "relay"),
+		QueueName:    l.str("SQS_QUEUE_NAME", "relay-deliveries"),
+		QueueBackend: l.str("QUEUE_BACKEND", BackendSQS),
+
+		PubSubProject:      l.str("PUBSUB_PROJECT", "relay-local"),
+		PubSubTopic:        l.str("PUBSUB_TOPIC", "relay-deliveries"),
+		PubSubSubscription: l.str("PUBSUB_SUBSCRIPTION", "relay-deliveries-worker"),
+
 		BootstrapLocal: l.boolean("BOOTSTRAP_LOCAL", false),
 		GRPCAddr:       l.str("GRPC_ADDR", ":9090"),
 		HTTPAddr:       l.str("HTTP_ADDR", ":8080"),
@@ -65,6 +83,9 @@ func Load(getenv func(string) string) (Config, error) {
 		ClientRatePerSecond: l.float("RATE_LIMIT_CLIENT_PER_SECOND", 5),
 		PhoneRateBurst:      l.integer("RATE_LIMIT_PHONE_BURST", 3),
 		PhoneRatePerSecond:  l.float("RATE_LIMIT_PHONE_PER_SECOND", 0.05),
+	}
+	if cfg.QueueBackend != BackendSQS && cfg.QueueBackend != BackendPubSub {
+		l.fail("QUEUE_BACKEND", fmt.Errorf("must be %q or %q", BackendSQS, BackendPubSub))
 	}
 	if err := cfg.LogLevel.UnmarshalText([]byte(l.str("LOG_LEVEL", "info"))); err != nil {
 		l.fail("LOG_LEVEL", err)

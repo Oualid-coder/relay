@@ -28,6 +28,9 @@ func TestLoadDefaults(t *testing.T) {
 		cfg.ShutdownGrace != 10*time.Second {
 		t.Errorf("resilience defaults = %+v", cfg)
 	}
+	if cfg.QueueBackend != BackendSQS || cfg.PubSubProject != "relay-local" || cfg.PubSubTopic != "relay-deliveries" || cfg.PubSubSubscription != "relay-deliveries-worker" {
+		t.Errorf("queue defaults = %+v", cfg)
+	}
 	if cfg.ClientRateBurst != 60 || cfg.ClientRatePerSecond != 5 || cfg.PhoneRateBurst != 3 || cfg.PhoneRatePerSecond != 0.05 {
 		t.Errorf("rate limit defaults = %+v", cfg)
 	}
@@ -41,6 +44,7 @@ func TestLoadOverrides(t *testing.T) {
 		"LOG_LEVEL":       "debug",
 		"OTP_HASH_KEY":    strings.Repeat("ab", 32),
 
+		"QUEUE_BACKEND":               "pubsub",
 		"SEND_MAX_ATTEMPTS":           "5",
 		"SEND_BACKOFF_BASE":           "10ms",
 		"BREAKER_COOLDOWN":            "3s",
@@ -55,6 +59,9 @@ func TestLoadOverrides(t *testing.T) {
 	if err := cfg.RequireHashKey(); err != nil {
 		t.Error(err)
 	}
+	if cfg.QueueBackend != BackendPubSub {
+		t.Errorf("backend = %q", cfg.QueueBackend)
+	}
 	if cfg.SendMaxAttempts != 5 || cfg.SendBackoffBase != 10*time.Millisecond || cfg.BreakerCooldown != 3*time.Second || cfg.PhoneRatePerSecond != 0.5 {
 		t.Errorf("cfg = %+v", cfg)
 	}
@@ -66,6 +73,7 @@ func TestLoadRejectsBadValues(t *testing.T) {
 		{"OTP_HASH_KEY": "abcd"}, // too short
 		{"BOOTSTRAP_LOCAL": "maybe"},
 		{"LOG_LEVEL": "loud"},
+		{"QUEUE_BACKEND": "kafka"},
 		{"SEND_MAX_ATTEMPTS": "0"},
 		{"SEND_MAX_ATTEMPTS": "three"},
 		{"SEND_BACKOFF_BASE": "5s", "SEND_BACKOFF_MAX": "1s"},

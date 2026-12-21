@@ -13,9 +13,11 @@ GOVULNCHECK_VERSION := v1.10.0
 # against the emulators started by `make up`. Credentials are dummies.
 DYNAMODB_PORT ?= 8700
 SQS_PORT ?= 8724
+PUBSUB_PORT ?= 8785
 LOCAL_ENV = AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \
 	AWS_ENDPOINT_URL_DYNAMODB=http://localhost:$(DYNAMODB_PORT) \
 	AWS_ENDPOINT_URL_SQS=http://localhost:$(SQS_PORT) \
+	PUBSUB_EMULATOR_HOST=localhost:$(PUBSUB_PORT) \
 	BOOTSTRAP_LOCAL=true
 
 .DEFAULT_GOAL := help
@@ -80,6 +82,13 @@ run-worker: ## Run the worker on the host against the emulators
 .PHONY: demo
 demo: up ## Start everything, send an OTP over REST and verify it
 	./scripts/demo.sh
+
+.PHONY: demo-pubsub
+demo-pubsub: var/dev.env ## Same demo with Google Cloud Pub/Sub instead of SQS (configuration only)
+	QUEUE_BACKEND=pubsub docker compose up -d --build --wait
+	./scripts/demo.sh
+	@echo "queue backend in use: $$(docker compose logs api --no-log-prefix | jq -Rr 'fromjson? | select(.msg == "api started") | .queue_backend' | tail -n 1)"
+	docker compose up -d --wait
 
 .PHONY: chaos
 chaos: up ## Measured failure scenario: 1000 OTPs with an SMS outage in the middle
