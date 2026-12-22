@@ -224,13 +224,13 @@ curl -X PUT localhost:8781/admin/faults/sms -d '{}'              # repaired
 `make chaos` sends 1,000 OTPs at 25/s, takes the SMS provider down for the middle 40% of the run, and reports what happened. Delivery counts are read from DynamoDB, resilience counts from the worker's metrics. Output of an actual run on a laptop (figures vary slightly from run to run, the random 2% baseline error rate included):
 
 ```
-Scenario: 1000 OTPs at 25/s over 20 clients, preferred channel SMS.
+Scenario: 1000 OTPs at 25/s over 5 authenticated clients, preferred channel SMS.
 Baseline faults: SMS 20ms + 2% errors, WhatsApp 30ms + 2% errors, email 50ms.
 SMS provider DOWN from request 301 to request 700.
 
 [  12.0s] SMS provider is DOWN
-[  28.0s] SMS provider is BACK
-[  40.3s] all requests sent, waiting for the queue to drain
+[  28.3s] SMS provider is BACK
+[  40.4s] all requests sent, waiting for the queue to drain
 
 RESULTS
   requests sent              1000
@@ -238,25 +238,25 @@ RESULTS
   rejected (rate limit)      0
   API errors                 0
   delivered                  1000
-    via sms                  495
-    via whatsapp             505
+    via sms                  499
+    via whatsapp             501
     via email                0
   lost (accepted, never delivered)   0
   delivered twice                    0
 
-  outage duration            16.0s
-  channel fallbacks          505 (sms>whatsapp 505, whatsapp>email 0)
-  provider calls             1029 (29 failed)
-  retries                    28
+  outage duration            16.3s
+  channel fallbacks          501 (sms>whatsapp 501, whatsapp>email 0)
+  provider calls             1032 (32 failed)
+  retries                    31
   SMS breaker opened         2 time(s)
-  SMS calls short-circuited  504
+  SMS calls short-circuited  500
   messages requeued (all channels failed)  0
 
-  request-to-delivery latency   p50 37ms   p95 124ms   p99 177ms   max 303ms
-  send phase 40.3s, drain 2.3s
+  request-to-delivery latency   p50 37ms   p95 140ms   p99 203ms   max 470ms
+  send phase 40.4s, drain 2.2s
 ```
 
-Reading the run: the breaker opened after 5 consecutive failed calls and short-circuited the SMS provider for the rest of the outage, so 504 messages went straight to WhatsApp without waiting on a dead provider. A probe at the 10-second mark failed and reopened the breaker (hence "opened 2 times"); SMS traffic resumed with the first successful probe after the repair. The remaining failed calls are the 2% baseline errors, absorbed by retries. No request was lost and none was delivered twice.
+Reading the run: the breaker opened after 5 consecutive failed calls and short-circuited the SMS provider for the rest of the outage, so 500 calls never reached the dead provider and the messages went straight to WhatsApp. A probe at the 10-second mark failed and reopened the breaker (hence "opened 2 times"); SMS traffic resumed with the first successful probe after the repair. The other failed calls are the 2% baseline errors, absorbed by retries. No request was lost and none was delivered twice. The requests are authenticated (five test clients, one token each) and go through the rate limiter and the fraud check like any other.
 
 ### Observability
 
