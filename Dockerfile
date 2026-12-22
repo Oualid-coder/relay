@@ -1,5 +1,8 @@
 # One image holding both binaries; the compose service picks the command.
 FROM golang:1.26.11-alpine3.24 AS build
+# The image pins GOTOOLCHAIN=local; auto lets the toolchain line of go.mod decide
+# (checksum-verified download), so go.mod stays the single source of truth.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -231,8 +231,8 @@ Baseline faults: SMS 20ms + 2% errors, WhatsApp 30ms + 2% errors, email 50ms.
 SMS provider DOWN from request 301 to request 700.
 
 [  12.0s] SMS provider is DOWN
-[  28.3s] SMS provider is BACK
-[  40.4s] all requests sent, waiting for the queue to drain
+[  28.1s] SMS provider is BACK
+[  40.0s] all requests sent, waiting for the queue to drain
 
 RESULTS
   requests sent              1000
@@ -240,25 +240,25 @@ RESULTS
   rejected (rate limit)      0
   API errors                 0
   delivered                  1000
-    via sms                  499
-    via whatsapp             501
+    via sms                  492
+    via whatsapp             508
     via email                0
   lost (accepted, never delivered)   0
   delivered twice                    0
 
-  outage duration            16.3s
-  channel fallbacks          501 (sms>whatsapp 501, whatsapp>email 0)
-  provider calls             1032 (32 failed)
-  retries                    31
+  outage duration            16.0s
+  channel fallbacks          508 (sms>whatsapp 508, whatsapp>email 0)
+  provider calls             1029 (29 failed)
+  retries                    28
   SMS breaker opened         2 time(s)
-  SMS calls short-circuited  500
+  SMS calls short-circuited  507
   messages requeued (all channels failed)  0
 
-  request-to-delivery latency   p50 37ms   p95 140ms   p99 203ms   max 470ms
-  send phase 40.4s, drain 2.2s
+  request-to-delivery latency   p50 36ms   p95 122ms   p99 175ms   max 331ms
+  send phase 40.0s, drain 2.2s
 ```
 
-Reading the run: the breaker opened after 5 consecutive failed calls and short-circuited the SMS provider for the rest of the outage, so 500 calls never reached the dead provider and the messages went straight to WhatsApp. A probe at the 10-second mark failed and reopened the breaker (hence "opened 2 times"); SMS traffic resumed with the first successful probe after the repair. The other failed calls are the 2% baseline errors, absorbed by retries. No request was lost and none was delivered twice. The requests are authenticated (five test clients, one token each) and go through the rate limiter and the fraud check like any other.
+Reading the run: the breaker opened after 5 consecutive failed calls and short-circuited the SMS provider for the rest of the outage, so 507 calls never reached the dead provider and the messages went straight to WhatsApp. A probe at the 10-second mark failed and reopened the breaker (hence "opened 2 times"); SMS traffic resumed with the first successful probe after the repair. The other failed calls are the 2% baseline errors, absorbed by retries. No request was lost and none was delivered twice. The requests are authenticated (five test clients, one token each) and go through the rate limiter and the fraud check like any other.
 
 ### Observability
 
@@ -485,7 +485,7 @@ Every dependency, tool and image is pinned to an exact version.
 
 | Component | Version | Licence |
 | --- | --- | --- |
-| Go toolchain | 1.26.11 | BSD-3-Clause |
+| Go toolchain | 1.26.12 (pinned in `go.mod`) | BSD-3-Clause |
 | `github.com/aws/aws-sdk-go-v2` (+ `config`, `service/dynamodb`, `service/sqs`) | 1.49.0 (1.33.27, 1.74.4, 1.53.3) | Apache-2.0 |
 | `google.golang.org/grpc` | 1.85.0 | Apache-2.0 |
 | `google.golang.org/protobuf` (+ `protoc-gen-go`) | 1.36.12 | BSD-3-Clause |
@@ -499,7 +499,7 @@ Every dependency, tool and image is pinned to an exact version.
 | `grafana/grafana` | 13.3.2 | AGPL-3.0 (used unmodified, as a tool) |
 | `amazon/dynamodb-local` | 3.3.2 | AWS DynamoDB Local licence agreement |
 | `softwaremill/elasticmq-native` | 1.7.1 | Apache-2.0 |
-| `golang` (build image) | 1.26.11-alpine3.24 | BSD-3-Clause |
+| `golang` (build image) | 1.26.11-alpine3.24, which fetches the `go.mod` toolchain | BSD-3-Clause |
 | runtime image | `scratch` + the CA certificates of the build image | - |
 | `cloud.google.com/go/pubsub/v2` | 2.9.0 | Apache-2.0 |
 | `github.com/aws/aws-lambda-go` | 1.55.1 | Apache-2.0 |
