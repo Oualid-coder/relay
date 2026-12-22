@@ -262,6 +262,11 @@ func (m *Metrics) OTPRequested(c domain.Channel) { m.inc("requested:" + string(c
 // RateLimited implements app.Metrics.
 func (m *Metrics) RateLimited(scope string) { m.inc("rate_limited:" + scope) }
 
+// FraudDecision implements app.Metrics.
+func (m *Metrics) FraudDecision(d app.FraudDecision, scorer string) {
+	m.inc("fraud:" + string(d) + ":" + scorer)
+}
+
 // Verified implements app.Metrics.
 func (m *Metrics) Verified(r app.VerifyResult) { m.inc("verified:" + string(r)) }
 

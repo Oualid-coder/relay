@@ -122,3 +122,34 @@ func TestAuthConfiguration(t *testing.T) {
 		t.Errorf("explicit jwks url ignored: %q", cfg.OIDCJWKSURL)
 	}
 }
+
+func TestFraudConfiguration(t *testing.T) {
+	env := func(values map[string]string) func(string) string {
+		return func(name string) string { return values[name] }
+	}
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.FraudRiskyPrefixes) != 4 || cfg.FraudChallengeScore != 0.5 || cfg.FraudBlockScore != 0.8 || cfg.AnthropicKeySet {
+		t.Errorf("defaults: %+v", cfg)
+	}
+
+	cfg, err = Load(env(map[string]string{"FRAUD_RISKY_PREFIXES": " +4470, +3389 ,", "FRAUD_BLOCK_SCORE": "0.6", "ANTHROPIC_API_KEY": "placeholder"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.FraudRiskyPrefixes) != 2 || cfg.FraudRiskyPrefixes[1] != "+3389" || cfg.FraudBlockScore != 0.6 || !cfg.AnthropicKeySet {
+		t.Errorf("overrides: %+v", cfg)
+	}
+
+	cfg, _ = Load(env(map[string]string{"FRAUD_RISKY_PREFIXES": "none"}))
+	if len(cfg.FraudRiskyPrefixes) != 0 {
+		t.Errorf("none: %v", cfg.FraudRiskyPrefixes)
+	}
+
+	// A block threshold below the challenge threshold makes no sense.
+	if _, err := Load(env(map[string]string{"FRAUD_CHALLENGE_SCORE": "0.9", "FRAUD_BLOCK_SCORE": "0.5"})); err == nil {
+		t.Error("inconsistent thresholds must be rejected")
+	}
+}

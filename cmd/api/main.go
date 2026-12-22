@@ -20,6 +20,7 @@ import (
 
 	relayv1 "relay/api/gen/relay/v1"
 	"relay/internal/adapters/dynamodb"
+	"relay/internal/adapters/fraud"
 	grpcadapter "relay/internal/adapters/grpc"
 	"relay/internal/adapters/oidc"
 	"relay/internal/adapters/prommetrics"
@@ -66,11 +67,30 @@ func run() error {
 
 	clock := system.Clock{}
 	metrics := prommetrics.New()
+
+	// Fraud scoring: heuristics by default; a Claude model gives a second
+	// opinion on suspicious requests only when an API key is configured.
+	heuristic := fraud.NewHeuristic(fraud.Config{
+		RiskyPrefixes:      cfg.FraudRiskyPrefixes,
+		Window:             cfg.FraudWindow,
+		SequentialDistance: int64(cfg.FraudSequentialDistance),
+		SequentialMin:      cfg.FraudSequentialMin,
+		VolumeMax:          cfg.FraudVolumeMax,
+		ChallengeAt:        cfg.FraudChallengeScore,
+		BlockAt:            cfg.FraudBlockScore,
+	})
+	var scorer app.FraudScorer = heuristic
+	fraudScorer := fraud.ScorerHeuristic
+	if cfg.AnthropicKeySet {
+		scorer = fraud.NewLLM(heuristic, cfg.FraudLLMModel, cfg.FraudLLMTimeout, log)
+		fraudScorer = fraud.ScorerLLM + " (" + cfg.FraudLLMModel + ") with heuristic fallback"
+	}
 	server := grpcadapter.NewServer(
 		&app.SendOTP{
 			Store:      store,
 			Queue:      queue,
 			Limiter:    dynamodb.NewRateLimiter(ddb, cfg.Table, clock.Now),
+			Fraud:      scorer,
 			ClientRate: resilience.Rate{Burst: cfg.ClientRateBurst, PerSecond: cfg.ClientRatePerSecond},
 			PhoneRate:  resilience.Rate{Burst: cfg.PhoneRateBurst, PerSecond: cfg.PhoneRatePerSecond},
 			Clock:      clock,
@@ -121,7 +141,7 @@ func run() error {
 	go func() { errc <- grpcServer.Serve(lis) }()
 	go func() { errc <- httpServer.ListenAndServe() }()
 	log.Info("api started", "grpc_addr", cfg.GRPCAddr, "http_addr", cfg.HTTPAddr, "queue_backend", cfg.QueueBackend,
-		"auth", !cfg.AuthDisabled, "oidc_issuer", cfg.OIDCIssuer)
+		"auth", !cfg.AuthDisabled, "oidc_issuer", cfg.OIDCIssuer, "fraud_scorer", fraudScorer)
 
 	select {
 	case err := <-errc:

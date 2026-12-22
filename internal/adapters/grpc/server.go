@@ -96,6 +96,14 @@ func (s *Server) toStatus(ctx context.Context, method string, err error) error {
 		errors.Is(err, domain.ErrInvalidChannel),
 		errors.Is(err, domain.ErrInvalidClientID):
 		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, domain.ErrFraudBlocked):
+		// HTTP 403. The reasons stay in the logs: they would help an
+		// attacker tune his traffic.
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, domain.ErrChallengeRequired):
+		// HTTP 400 FAILED_PRECONDITION: the client must prove a human is
+		// there (CAPTCHA or similar) before asking again.
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, domain.ErrRateLimited):
 		// The gateway translates ResourceExhausted to HTTP 429.
 		return status.Error(codes.ResourceExhausted, err.Error())

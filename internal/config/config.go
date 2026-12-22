@@ -46,6 +46,19 @@ type Config struct {
 	OIDCJWKSURL  string
 	OIDCAudience string
 
+	// Fraud detection (API). The model-backed scorer is used only when
+	// AnthropicKeySet is true.
+	FraudRiskyPrefixes      []string
+	FraudWindow             time.Duration
+	FraudSequentialDistance int
+	FraudSequentialMin      int
+	FraudVolumeMax          int
+	FraudChallengeScore     float64
+	FraudBlockScore         float64
+	FraudLLMModel           string
+	FraudLLMTimeout         time.Duration
+	AnthropicKeySet         bool
+
 	// Rate limits (API): token buckets per client id and per phone number.
 	ClientRateBurst     int
 	ClientRatePerSecond float64
@@ -91,6 +104,17 @@ func Load(getenv func(string) string) (Config, error) {
 		OIDCJWKSURL:  l.str("OIDC_JWKS_URL", ""),
 		OIDCAudience: l.str("OIDC_AUDIENCE", "relay-api"),
 
+		FraudRiskyPrefixes:      l.list("FRAUD_RISKY_PREFIXES", []string{"+881", "+882", "+883", "+979"}),
+		FraudWindow:             l.duration("FRAUD_WINDOW", 10*time.Minute),
+		FraudSequentialDistance: l.integer("FRAUD_SEQUENTIAL_DISTANCE", 100),
+		FraudSequentialMin:      l.integer("FRAUD_SEQUENTIAL_MIN", 3),
+		FraudVolumeMax:          l.integer("FRAUD_VOLUME_MAX", 1000),
+		FraudChallengeScore:     l.float("FRAUD_CHALLENGE_SCORE", 0.5),
+		FraudBlockScore:         l.float("FRAUD_BLOCK_SCORE", 0.8),
+		FraudLLMModel:           l.str("FRAUD_LLM_MODEL", "claude-opus-5-6"),
+		FraudLLMTimeout:         l.duration("FRAUD_LLM_TIMEOUT", 3*time.Second),
+		AnthropicKeySet:         getenv("ANTHROPIC_API_KEY") != "",
+
 		ClientRateBurst:     l.integer("RATE_LIMIT_CLIENT_BURST", 60),
 		ClientRatePerSecond: l.float("RATE_LIMIT_CLIENT_PER_SECOND", 5),
 		PhoneRateBurst:      l.integer("RATE_LIMIT_PHONE_BURST", 3),
@@ -125,6 +149,13 @@ func Load(getenv func(string) string) (Config, error) {
 		"BREAKER_FAILURE_THRESHOLD":    cfg.BreakerFailureThreshold >= 1,
 		"BREAKER_COOLDOWN":             cfg.BreakerCooldown > 0,
 		"SHUTDOWN_GRACE":               cfg.ShutdownGrace > 0,
+		"FRAUD_WINDOW":                 cfg.FraudWindow > 0,
+		"FRAUD_SEQUENTIAL_DISTANCE":    cfg.FraudSequentialDistance >= 1,
+		"FRAUD_SEQUENTIAL_MIN":         cfg.FraudSequentialMin >= 1,
+		"FRAUD_VOLUME_MAX":             cfg.FraudVolumeMax >= 1,
+		"FRAUD_CHALLENGE_SCORE":        cfg.FraudChallengeScore > 0 && cfg.FraudChallengeScore <= 1,
+		"FRAUD_BLOCK_SCORE":            cfg.FraudBlockScore >= cfg.FraudChallengeScore && cfg.FraudBlockScore <= 1,
+		"FRAUD_LLM_TIMEOUT":            cfg.FraudLLMTimeout > 0,
 		"RATE_LIMIT_CLIENT_BURST":      cfg.ClientRateBurst >= 1,
 		"RATE_LIMIT_CLIENT_PER_SECOND": cfg.ClientRatePerSecond > 0,
 		"RATE_LIMIT_PHONE_BURST":       cfg.PhoneRateBurst >= 1,
@@ -179,6 +210,24 @@ func (l *loader) str(name, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// list reads a comma-separated list. "none" means an empty list.
+func (l *loader) list(name string, fallback []string) []string {
+	v := l.getenv(name)
+	if v == "" {
+		return fallback
+	}
+	if v == "none" {
+		return nil
+	}
+	var out []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (l *loader) boolean(name string, fallback bool) bool {

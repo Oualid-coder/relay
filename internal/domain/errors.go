@@ -13,6 +13,10 @@ var (
 	ErrAlreadyUsed     = errors.New("otp already used")
 	ErrTooManyAttempts = errors.New("too many verification attempts")
 	ErrRateLimited     = errors.New("rate limit exceeded")
+	// ErrFraudBlocked and ErrChallengeRequired are the two ways the fraud
+	// check refuses a send request.
+	ErrFraudBlocked      = errors.New("request blocked")
+	ErrChallengeRequired = errors.New("additional verification required")
 	// ErrDeliveryNotClaimable means another worker is delivering the OTP or
 	// it has already been delivered.
 	ErrDeliveryNotClaimable = errors.New("delivery not claimable")

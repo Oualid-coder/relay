@@ -23,6 +23,9 @@ type SendOTP struct {
 	Store   OTPStore
 	Queue   MessageQueue
 	Limiter RateLimiter
+	// Fraud scores the request before anything is stored or sent. Nil
+	// disables the check.
+	Fraud FraudScorer
 	// ClientRate and PhoneRate bound the requests of one client id and the
 	// codes sent to one phone number.
 	ClientRate resilience.Rate
@@ -45,6 +48,10 @@ func (uc *SendOTP) Execute(ctx context.Context, in SendOTPInput) (string, error)
 		return "", err
 	}
 	if err := uc.checkRate(ctx, ScopePhone, in.Phone, uc.PhoneRate); err != nil {
+		return "", err
+	}
+
+	if err := uc.checkFraud(ctx, in); err != nil {
 		return "", err
 	}
 
@@ -101,6 +108,39 @@ func (e *RateLimitedError) Error() string {
 
 // Is implements errors.Is support.
 func (e *RateLimitedError) Is(target error) bool { return target == domain.ErrRateLimited }
+
+// checkFraud asks the scorer and refuses the request unless it is allowed.
+// Every decision is logged and counted.
+func (uc *SendOTP) checkFraud(ctx context.Context, in SendOTPInput) error {
+	if uc.Fraud == nil {
+		return nil
+	}
+	assessment, err := uc.Fraud.Score(ctx, FraudInput{ClientID: in.ClientID, Phone: in.Phone, Channel: in.Channel, At: uc.Clock.Now()})
+	if err != nil {
+		return fmt.Errorf("fraud scorer: %w", err)
+	}
+	uc.Metrics.FraudDecision(assessment.Decision, assessment.Scorer)
+	attrs := []any{
+		"decision", string(assessment.Decision),
+		"score", assessment.Score,
+		"reasons", assessment.Reasons,
+		"scorer", assessment.Scorer,
+		"client_id", in.ClientID,
+		"phone", domain.MaskPhone(in.Phone),
+	}
+	switch assessment.Decision {
+	case FraudAllow:
+		uc.Log.DebugContext(ctx, "fraud check", attrs...)
+		return nil
+	case FraudChallenge:
+		uc.Log.WarnContext(ctx, "fraud check", attrs...)
+		return domain.ErrChallengeRequired
+	default:
+		// Block, and anything a scorer should never return.
+		uc.Log.WarnContext(ctx, "fraud check", attrs...)
+		return domain.ErrFraudBlocked
+	}
+}
 
 // checkRate takes a token from the scope's bucket. A limiter failure rejects
 // the request: failing open would turn a store incident into an open bar.

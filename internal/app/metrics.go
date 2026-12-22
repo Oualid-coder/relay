@@ -36,6 +36,8 @@ type Metrics interface {
 	OTPRequested(channel domain.Channel)
 	// RateLimited counts a SendOTP rejected by the rate limiter.
 	RateLimited(scope string)
+	// FraudDecision counts the outcome of the fraud check, by scorer.
+	FraudDecision(decision FraudDecision, scorer string)
 	// Verified counts a verification by outcome.
 	Verified(result VerifyResult)
 	// SendAttempt records one call to a provider.
@@ -63,6 +65,9 @@ func (NopMetrics) OTPRequested(domain.Channel) {}
 
 // RateLimited implements Metrics.
 func (NopMetrics) RateLimited(string) {}
+
+// FraudDecision implements Metrics.
+func (NopMetrics) FraudDecision(FraudDecision, string) {}
 
 // Verified implements Metrics.
 func (NopMetrics) Verified(VerifyResult) {}

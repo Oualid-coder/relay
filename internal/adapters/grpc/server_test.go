@@ -163,3 +163,26 @@ func TestAuthenticatedClientOverridesTheRequestField(t *testing.T) {
 		t.Errorf("client id = %q, want the authenticated one", otp.ClientID)
 	}
 }
+
+type fixedScorer app.FraudDecision
+
+func (s fixedScorer) Score(context.Context, app.FraudInput) (app.FraudAssessment, error) {
+	return app.FraudAssessment{Decision: app.FraudDecision(s), Score: 0.9, Scorer: "test"}, nil
+}
+
+func TestFraudDecisionsMapToStatusCodes(t *testing.T) {
+	for decision, want := range map[app.FraudDecision]codes.Code{
+		app.FraudBlock:     codes.PermissionDenied,
+		app.FraudChallenge: codes.FailedPrecondition,
+	} {
+		srv, _, _, _ := newTestServer()
+		srv.send.(*app.SendOTP).Fraud = fixedScorer(decision)
+		_, err := srv.SendOTP(context.Background(), &relayv1.SendOTPRequest{Phone: "+33612345678", ClientId: "client-a"})
+		if status.Code(err) != want {
+			t.Errorf("%s: code = %s, want %s", decision, status.Code(err), want)
+		}
+		if strings.Contains(status.Convert(err).Message(), "0.9") || strings.Contains(status.Convert(err).Message(), "test") {
+			t.Errorf("%s: the message leaks scoring details: %q", decision, status.Convert(err).Message())
+		}
+	}
+}

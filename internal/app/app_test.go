@@ -492,3 +492,73 @@ func TestVerifyByAnotherClientLooksUnknownAndBurnsNoAttempt(t *testing.T) {
 		t.Fatalf("owner: result = %s, err = %v; want ok", r, err)
 	}
 }
+
+// scripted is a FraudScorer returning a fixed assessment.
+type scripted struct {
+	assessment app.FraudAssessment
+	err        error
+	seen       []app.FraudInput
+}
+
+func (s *scripted) Score(_ context.Context, in app.FraudInput) (app.FraudAssessment, error) {
+	s.seen = append(s.seen, in)
+	return s.assessment, s.err
+}
+
+func TestSendFraudDecisions(t *testing.T) {
+	cases := []struct {
+		decision app.FraudDecision
+		wantErr  error
+	}{
+		{app.FraudAllow, nil},
+		{app.FraudChallenge, domain.ErrChallengeRequired},
+		{app.FraudBlock, domain.ErrFraudBlocked},
+		{app.FraudDecision("???"), domain.ErrFraudBlocked}, // unknown: refuse
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.decision), func(t *testing.T) {
+			f := newFixture()
+			scorer := &scripted{assessment: app.FraudAssessment{Decision: tc.decision, Score: 0.7, Scorer: "test"}}
+			f.send.Fraud = scorer
+
+			id, err := f.send.Execute(context.Background(), app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if len(scorer.seen) != 1 || scorer.seen[0].ClientID != "client-a" || scorer.seen[0].Phone != phone {
+				t.Fatalf("scorer input = %+v", scorer.seen)
+			}
+			if f.metrics.Count("fraud:"+string(tc.decision)+":test") != 1 {
+				t.Error("the decision was not counted")
+			}
+			// A refused request stores nothing and sends nothing.
+			if tc.wantErr != nil && (id != "" || len(f.queue.Published) != 0) {
+				t.Errorf("refused request left traces: id = %q, queued = %d", id, len(f.queue.Published))
+			}
+			if tc.wantErr == nil && len(f.queue.Published) != 1 {
+				t.Errorf("allowed request was not queued")
+			}
+		})
+	}
+}
+
+func TestSendFraudScorerFailureIsAnError(t *testing.T) {
+	f := newFixture()
+	f.send.Fraud = &scripted{err: errors.New("boom")}
+	if _, err := f.send.Execute(context.Background(), app.SendOTPInput{Phone: phone, Channel: domain.ChannelSMS, ClientID: "client-a"}); err == nil {
+		t.Fatal("a failing scorer must not let the request through")
+	}
+	if len(f.queue.Published) != 0 {
+		t.Error("nothing must be queued")
+	}
+}
+
+func TestInvalidRequestsAreNotScored(t *testing.T) {
+	f := newFixture()
+	scorer := &scripted{assessment: app.FraudAssessment{Decision: app.FraudAllow}}
+	f.send.Fraud = scorer
+	_, _ = f.send.Execute(context.Background(), app.SendOTPInput{Phone: "0612345678", Channel: domain.ChannelSMS, ClientID: "client-a"})
+	if len(scorer.seen) != 0 {
+		t.Error("a malformed number must be rejected before the fraud check")
+	}
+}

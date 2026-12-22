@@ -20,6 +20,7 @@ type Metrics struct {
 
 	requests          *prometheus.CounterVec
 	rateLimited       *prometheus.CounterVec
+	fraudDecisions    *prometheus.CounterVec
 	verifications     *prometheus.CounterVec
 	sendAttempts      *prometheus.CounterVec
 	sendDuration      *prometheus.HistogramVec
@@ -43,6 +44,9 @@ func New() *Metrics {
 		rateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "relay_rate_limited_total", Help: "OTP requests rejected by the rate limiter, by scope (client or phone).",
 		}, []string{"scope"}),
+		fraudDecisions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "relay_fraud_decisions_total", Help: "Outcome of the fraud check on send requests, by decision and scorer.",
+		}, []string{"decision", "scorer"}),
 		verifications: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "relay_otp_verifications_total", Help: "Verifications, by result.",
 		}, []string{"result"}),
@@ -82,7 +86,7 @@ func New() *Metrics {
 	m.registry.MustRegister(
 		m.requests, m.rateLimited, m.verifications, m.sendAttempts, m.sendDuration, m.retries,
 		m.fallbacks, m.breakerRejections, m.breakerState, m.breakerChanges, m.delivered,
-		m.deliveryLatency, m.deliveryFailures,
+		m.deliveryLatency, m.deliveryFailures, m.fraudDecisions,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
@@ -103,6 +107,11 @@ func (m *Metrics) OTPRequested(channel domain.Channel) {
 
 // RateLimited implements app.Metrics.
 func (m *Metrics) RateLimited(scope string) { m.rateLimited.WithLabelValues(scope).Inc() }
+
+// FraudDecision implements app.Metrics.
+func (m *Metrics) FraudDecision(decision app.FraudDecision, scorer string) {
+	m.fraudDecisions.WithLabelValues(string(decision), scorer).Inc()
+}
 
 // Verified implements app.Metrics.
 func (m *Metrics) Verified(result app.VerifyResult) {
