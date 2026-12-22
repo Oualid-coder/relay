@@ -13,64 +13,96 @@ Sending a login code looks trivial until it has to be reliable:
 - codes are low-entropy secrets (10^6 values): they must not be readable from the database, must expire, must be single use, and guessing must be capped;
 - several API and worker instances run at once, so every rule has to hold under concurrency.
 
-relay solves this with a small hexagonal core, conditional writes in DynamoDB and an SQS-backed worker.
+And once it is exposed, it attracts abuse: every OTP costs money, so the API must know who is calling, cap what each caller can do, and refuse traffic that looks like SMS pumping.
+
+relay solves this with a small hexagonal core, conditional writes in DynamoDB, a queue-backed worker (SQS or Pub/Sub, as a binary or as a Lambda function), per-provider circuit breakers with channel fallback, OIDC authentication and a fraud check in front of every send.
+
+**What is in the repository**
+
+| Topic | Where to look |
+| --- | --- |
+| DynamoDB single-table design, conditional writes, TTL | [DynamoDB data model](#dynamodb-data-model), `internal/adapters/dynamodb` |
+| Asynchronous messaging, idempotent consumers | `internal/app/deliver.go`, `internal/adapters/sqs`, `internal/adapters/pubsub` |
+| gRPC and REST from one contract | `api/proto`, `internal/adapters/grpc` |
+| Hexagonal, multi-cloud core | [Multi-cloud](#multi-cloud-sqs-or-pubsub), `internal/app/ports.go`, `internal/wire` |
+| Serverless worker | [Worker as a Lambda function](#worker-as-a-lambda-function), `cmd/lambda` |
+| Retries, circuit breaker, rate limiter, chaos test | [Resilience](#resilience), `internal/resilience`, `cmd/chaos` |
+| Terraform with a locked remote state | [Infrastructure as code](#infrastructure-as-code), `infra/terraform` |
+| GitLab CI and GitHub Actions | [Continuous integration](#continuous-integration) |
+| OIDC / Keycloak | [Security: OIDC authentication](#security-oidc-authentication), `internal/adapters/oidc` |
+| LLM integration with a deterministic fallback | [Fraud detection](#fraud-detection), `internal/adapters/fraud` |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     client([Client])
+    idp[Keycloak<br/>OIDC provider]
 
     subgraph inbound[Inbound adapters]
-        rest[REST gateway]
-        grpc[gRPC server]
-        consumer[Queue consumer]
+        rest[REST gateway<br/>auth middleware]
+        grpc[gRPC server<br/>auth interceptor]
+        consumer[Queue consumer<br/>cmd/worker]
+        lambda[Lambda handler<br/>cmd/lambda]
     end
 
     subgraph core[Core - no external dependency]
         send[SendOTP]
         verify[VerifyOTP]
-        deliver[DeliverOTP]
+        deliver[DeliverOTP<br/>retries, breakers, fallback]
         domain[[Domain: OTP, Channel, DeliveryAttempt]]
     end
 
     subgraph outbound[Outbound adapters]
+        limiter[(DynamoDB<br/>RateLimiter)]
+        fraud[Heuristics, optional LLM<br/>FraudScorer]
         store[(DynamoDB<br/>OTPStore)]
-        queue[[SQS<br/>MessageQueue]]
-        sender[Fake senders<br/>ChannelSender]
+        queue[[SQS or Pub/Sub<br/>MessageQueue]]
+        sender[Fake SMS, WhatsApp, email<br/>ChannelSender]
     end
 
-    client -->|HTTP/JSON| rest --> grpc
-    client -->|gRPC| grpc
-    grpc --> send & verify
+    client -. client_credentials .-> idp
+    client -->|HTTP/JSON + JWT| rest
+    client -->|gRPC + JWT| grpc
+    rest & grpc -. JWKS .-> idp
+    rest & grpc --> send & verify
+    send --> limiter
+    send --> fraud
     send --> store
     send --> queue
     verify --> store
-    queue -.->|at least once| consumer --> deliver
+    queue -.->|at least once| consumer & lambda
+    consumer & lambda --> deliver
     deliver --> store
-    deliver --> sender
+    deliver -->|sms, then whatsapp, then email| sender
     send & verify & deliver --- domain
 ```
 
-Two binaries share the same core:
+Three binaries share the same core:
 
 | Binary | Role |
 | --- | --- |
-| `cmd/api` | gRPC server (`:9090`) and REST gateway (`:8080`). Runs `SendOTP` and `VerifyOTP`. |
-| `cmd/worker` | Consumes the queue and runs `DeliverOTP`. |
+| `cmd/api` | gRPC server (`:9090`) and REST gateway (`:8080`). Authenticates, then runs `SendOTP` and `VerifyOTP`. |
+| `cmd/worker` | Consumes the queue (SQS or Pub/Sub) and runs `DeliverOTP`. |
+| `cmd/lambda` | The same `DeliverOTP` as an SQS-triggered Lambda function. |
 
 ```
 api/proto/            gRPC contract and REST mapping (buf)
 api/gen/              generated code (committed)
-cmd/api, cmd/worker   composition roots
+cmd/api, cmd/worker, cmd/lambda   composition roots
+cmd/chaos             measured failure scenario
 internal/domain/      entities and pure business rules, standard library only
 internal/app/         use cases and the ports they depend on
+internal/resilience/  backoff, circuit breaker, token bucket (pure, no dependency)
 internal/adapters/    one package per technology implementing a port
+internal/wire/        composition shared by the binaries
+infra/terraform/      modules and environments
+deploy/               Prometheus, Grafana and Keycloak configuration
 ```
 
 ### Request flow
 
-**Send.** `SendOTP` validates the phone number (E.164), draws a 6-digit code from `crypto/rand`, stores an HMAC of the code with a 10-minute TTL, publishes a delivery message and returns the `request_id`. It never waits for the delivery.
+**Send.** The caller is authenticated from its access token. `SendOTP` validates the phone number (E.164), takes a token from the client's and the phone number's rate-limit buckets, asks the fraud scorer, then draws a 6-digit code from `crypto/rand`, stores an HMAC of the code with a 10-minute TTL, publishes a delivery message and returns the `request_id`. It never waits for the delivery.
 
 **Deliver.** The worker receives the message, *claims* the delivery with a conditional write, sends the code through the channel's sender, records the attempt, marks the OTP as sent, and only then deletes the message.
 
@@ -80,18 +112,29 @@ internal/adapters/    one package per technology implementing a port
 
 | RPC | REST | Request | Response |
 | --- | --- | --- | --- |
-| `relay.v1.OTPService/SendOTP` | `POST /v1/otp/send` | `phone`, `channel_preference`, `client_id` | `request_id` |
+| `relay.v1.OTPService/SendOTP` | `POST /v1/otp/send` | `phone`, `channel_preference` | `request_id` |
 | `relay.v1.OTPService/VerifyOTP` | `POST /v1/otp/verify` | `request_id`, `code` | `result` |
 
+Both calls need an access token (`Authorization: Bearer ...`), see [Security](#security-oidc-authentication). The client is the one the token was issued to; the `client_id` field of the request is only read when authentication is disabled.
+
 ```sh
-curl -X POST localhost:8780/v1/otp/send \
-  -d '{"phone":"+14155550100","channel_preference":"CHANNEL_SMS","client_id":"demo-client"}'
+curl -X POST localhost:8780/v1/otp/send -H "Authorization: Bearer $TOKEN" \
+  -d '{"phone":"+14155550100","channel_preference":"CHANNEL_SMS"}'
 # {"requestId":"..."}
-curl -X POST localhost:8780/v1/otp/verify -d '{"request_id":"...","code":"123456"}'
+curl -X POST localhost:8780/v1/otp/verify -H "Authorization: Bearer $TOKEN" \
+  -d '{"request_id":"...","code":"123456"}'
 # {"result":"VERIFY_RESULT_OK"}
 ```
 
-Verification outcomes are business results carried in the response body with a successful status. Malformed input returns `INVALID_ARGUMENT` / HTTP 400.
+Verification outcomes are business results carried in the response body with a successful status.
+
+| Situation | gRPC | HTTP |
+| --- | --- | --- |
+| Missing, expired or invalid token | `UNAUTHENTICATED` | 401 |
+| Malformed input | `INVALID_ARGUMENT` | 400 |
+| Rate limit hit | `RESOURCE_EXHAUSTED` | 429 |
+| Fraud check asks for an extra proof | `FAILED_PRECONDITION` | 400 |
+| Fraud check blocks | `PERMISSION_DENIED` | 403 |
 
 ## DynamoDB data model
 
@@ -132,7 +175,7 @@ Single table, composite primary key:
 
 ## Design choices
 
-**Hexagonal architecture.** The domain has no dependency outside the standard library. Use cases depend on five ports (`OTPStore`, `MessageQueue`, `ChannelSender`, `Clock`, `CodeGenerator`, plus a small `IDGenerator`). Swapping SQS for another broker, or the worker binary for a serverless function, means writing an adapter; the core does not change. Unit tests run the real use cases against in-memory fakes of the ports, with no mocking framework.
+**Hexagonal architecture.** The domain has no dependency outside the standard library. Use cases depend on ports (`OTPStore`, `MessageQueue`, `ChannelSender`, `RateLimiter`, `FraudScorer`, `Clock`, `CodeGenerator`, `IDGenerator`). Swapping SQS for Pub/Sub, or the worker binary for a Lambda function, meant writing an adapter each time; the core did not change. Unit tests run the real use cases against in-memory fakes of the ports, with no mocking framework.
 
 **Only a keyed hash of the code is stored.** A plain SHA-256 of a 6-digit code can be reversed in a million tries, so the stored value is `HMAC-SHA256(key, request_id || code)` with a server-side secret. A leaked table is useless without the key, and binding the hash to the request id prevents replaying a hash on another request. Comparison uses `hmac.Equal` (constant time).
 
@@ -233,6 +276,75 @@ Reading the run: the breaker opened after 5 consecutive failed calls and short-c
 
 Alert rules (`deploy/prometheus/alerts.yml`): breaker open for 30 s, more than 20% of calls to a provider failing, deliveries failing on every channel, sustained rate-limit rejections.
 
+## Security: OIDC authentication
+
+Each business client of the platform is an OAuth 2.0 client. It gets an access token from the identity provider with the `client_credentials` grant and sends it on every call. Locally the provider is Keycloak, started by `make up` with a **test realm** imported at startup (`deploy/keycloak/relay-realm.template.json`): five confidential clients, `tenant-alpha` to `tenant-echo`.
+
+The API validates every token:
+
+| Check | How |
+| --- | --- |
+| Signature | Against the provider's JWKS, fetched lazily, cached, and refreshed when an unknown key id appears (key rotation). RS256 and ES256 only. |
+| Issuer | `iss` must equal `OIDC_ISSUER`. |
+| Audience | `aud` must contain `OIDC_AUDIENCE` (`relay-api`), so a token minted for another API of the same realm is refused. |
+| Expiry | `exp` in the future. Tokens live five minutes. |
+
+The same verifier (`internal/adapters/oidc`, built on `coreos/go-oidc`) is plugged in twice: as a **gRPC interceptor** and as a **REST middleware**. Both are needed because the REST gateway calls the service in process, without going through the gRPC interceptor chain. The health check stays open.
+
+What the identity is used for:
+
+- **Rate limiting.** The client id comes from the token (`azp`, or `client_id`), not from the request body: a caller cannot spend another client's quota by naming it.
+- **Isolation.** `VerifyOTP` treats a request id that belongs to another client as unknown, without consuming one of the owner's five attempts.
+- **Fraud scoring.** The per-client history below is keyed by the authenticated client.
+
+The API refuses to start without `OIDC_ISSUER` unless `AUTH_DISABLED=true` is set explicitly: it never runs open by accident. A rejected token is logged with its reason and answered with a generic 401.
+
+**About the test credentials.** Nothing in the repository is a credential. The realm template holds placeholders; `make up` generates a random secret per test client and a random Keycloak admin password into `var/keycloak.env`, and renders the realm file into `var/` (both ignored by git). They are local test values with no use anywhere else. Keycloak runs in development mode over plain HTTP on 127.0.0.1: fine for a demo, not a production setup.
+
+```sh
+. var/keycloak.env
+TOKEN=$(curl -s -X POST localhost:8740/realms/relay/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=tenant-alpha \
+  --data-urlencode "client_secret=$TEST_SECRET_TENANT_ALPHA" | jq -r .access_token)
+```
+
+Tests: a valid token, an expired one, a wrong audience, a wrong issuer, a signature from another key, a token without client claim, and an unreachable JWKS endpoint, on both the interceptor and the middleware, against a JWKS served by the test itself. An integration test validates a real Keycloak token.
+
+## Fraud detection
+
+SMS pumping (artificially inflated traffic) is the fraud specific to OTP platforms: an attacker triggers codes towards numbers he earns money on, usually by walking through a range of high-cost numbers. The platform pays for every message.
+
+`SendOTP` asks a `FraudScorer` port before anything is stored or sent. The decision is `allow`, `challenge` (the client must prove a human is there, with a CAPTCHA for instance, before asking again) or `block`. Every decision is logged with its score and reasons, and counted in `relay_fraud_decisions_total{decision,scorer}`. The caller only gets a generic message: the reasons would help an attacker tune his traffic.
+
+**Heuristic adapter (default, no network).** Three signals whose weights add up, capped at 1:
+
+| Signal | Weight | Default threshold |
+| --- | --- | --- |
+| Risky destination prefix | 0.5 | `+881`, `+882`, `+883`, `+979` (satellite, international networks, premium rate: non-geographic ranges, not countries) |
+| Burst towards neighbouring numbers | 0.6, then 0.9 | 3 other numbers within 100 of this one, by the same client, in 10 minutes; 0.9 from 9 neighbours |
+| Abnormal volume per client | 0.5 | more than 1,000 requests in 10 minutes |
+
+A score of 0.5 or more is a challenge, 0.8 or more a block. One signal alone challenges; two together block. Every threshold and the prefix list are configurable (`FRAUD_*`, see `.env.example`). Observed on the local stack for one client walking through a risky range (responses abridged, reasons taken from the API logs):
+
+```
+POST +881 12345678   -> 400 additional verification required   (risky_prefix, score 0.5)
+POST +881 10000000   -> 400 additional verification required
+POST +881 10000001   -> 400 additional verification required
+POST +881 10000002   -> 400 additional verification required
+POST +881 10000003   -> 403 request blocked                    (risky_prefix + sequential_numbers, score 1)
+```
+
+**LLM adapter (optional).** When `ANTHROPIC_API_KEY` is set, a Claude model (official Anthropic Go SDK, `claude-opus-5-6` by default, `FRAUD_LLM_MODEL` to change it) gives a second opinion, with these rules:
+
+- It is consulted **only for requests the heuristics find suspicious**. Traffic with no signal is allowed without a model call, so normal requests pay neither latency nor tokens.
+- It receives the signals and the first digits of the number, **never the full phone number**.
+- The answer is constrained by a JSON schema (structured outputs), then validated again in Go: known decision, score between 0 and 1, bounded reasons.
+- **Short timeout (3 s), no retry, automatic fallback**: on a timeout, an API error, a refusal, a truncated or invalid answer, the heuristic decision applies. The model can never take the API down or slow it beyond the timeout.
+
+Unit tests replace the SDK's message service with a fake: no network call. They cover the model's decision being applied, a false positive being cleared, and twelve fallback cases. An integration test calls the real API and is skipped without a key. **It has not been run for this project** (no key was used), so the model's actual judgement on this prompt is unmeasured; only the plumbing around it is tested. The default model needs an Anthropic organization with 30-day data retention.
+
+Limits: the history is in memory, per API instance and lost on restart (a shared store would be the next step); `challenge` only returns a status, the proof-of-human flow itself is out of scope.
+
 ## Multi-cloud: SQS or Pub/Sub
 
 The queue is a port (`app.MessageQueue`: `Publish` and `Consume`) with two adapters: `internal/adapters/sqs` and `internal/adapters/pubsub` (official Google Cloud client). The choice is configuration only, no code path in the domain or the use cases knows which one runs:
@@ -316,11 +428,11 @@ Two equivalent pipelines, with the same stages: `lint`, `test`, `test-integratio
 
 ## Running it
 
-Requirements: Go 1.26, Docker with Compose, `make`, `curl`, `jq`, `openssl`.
+Requirements: Go 1.26, Docker with Compose, `make`, `curl`, `jq`, `openssl`. No cloud account, nothing paid: everything runs locally.
 
 ```sh
 make tools              # install the pinned tools into ./bin (once)
-make up                 # build and start api, worker, DynamoDB Local, ElasticMQ
+make up                 # build and start everything: api, worker, emulators, Keycloak, Prometheus, Grafana
 make demo               # send an OTP over REST, read the code from the logs, verify it
 make test               # unit tests
 make test-integration   # integration tests against the emulators
@@ -337,18 +449,21 @@ make down               # stop and wipe
 
 `make run-api` and `make run-worker` run the binaries on the host against the emulators. `make help` lists every target.
 
-`make up` generates `var/dev.env` with a random `OTP_HASH_KEY` and `var/s3.env` with random credentials for the S3 emulator (both ignored by git). The AWS credentials in `docker-compose.yml` are placeholders the SDK requires; the emulators accept any value. See `.env.example` for all variables.
+`make up` generates, under `var/` (ignored by git), a random `OTP_HASH_KEY`, random credentials for the S3 emulator, and random secrets for the Keycloak test clients. The AWS credentials in `docker-compose.yml` are placeholders the SDK requires; the emulators accept any value. See `.env.example` for all variables.
 
-Local ports (bound to 127.0.0.1, overridable): REST `8780`, gRPC `8790`, worker `8781`, DynamoDB `8700`, SQS `8724`, Pub/Sub `8785`, Lambda emulator `8786`, S3 `8733`, Moto `8750`, Prometheus `8791`, Grafana `8730`.
+Local ports (bound to 127.0.0.1, overridable): REST `8780`, gRPC `8790`, worker `8781`, DynamoDB `8700`, SQS `8724`, Pub/Sub `8785`, Lambda emulator `8786`, S3 `8733`, Moto `8750`, Keycloak `8740`, Prometheus `8791`, Grafana `8730`.
 
 ### Demo output
 
 ```
+0. Access token for the TEST client tenant-alpha (client_credentials)
+   token received (expires in 300s)
+   the same API without a token answers HTTP 401
 1. SendOTP    POST http://localhost:8780/v1/otp/send
-   response:  {"requestId":"0e006393-b22c-4823-b404-ab4db518fcda"}
+   response:  {"requestId":"df1c9ea5-035f-4a21-aba5-f70c82c83888"}
 2. Waiting for the worker to deliver (reading the fake sender logs)
-   code read from logs: 327938
-3. VerifyOTP with a wrong code (327939)
+   code read from logs: 235177
+3. VerifyOTP with a wrong code (235178)
    response:  {"result":"VERIFY_RESULT_INVALID"}
 4. VerifyOTP with the right code
    response:  {"result":"VERIFY_RESULT_OK"}
@@ -359,8 +474,8 @@ DEMO OK
 
 ## Tests
 
-- **Unit** (`make test`): domain rules and the three use cases against in-memory fakes, including concurrency cases (fifty parallel guesses, duplicated deliveries) under the race detector.
-- **Integration** (`make test-integration`, build tag `integration`): the DynamoDB and SQS adapters against the emulators (conditional writes under concurrency, lease takeover, TTL deletion, redelivery after a failed handler, poison messages), the Pub/Sub adapter against Google's emulator, the Lambda function through the Runtime Interface Emulator, and a full send / deliver twice / verify flow.
+- **Unit** (`make test`): domain rules and the three use cases against in-memory fakes, including concurrency cases (fifty parallel guesses, duplicated deliveries) under the race detector; token validation against a JWKS served by the test; the fraud scorers, the LLM one against a fake of the SDK. No network, no Docker.
+- **Integration** (`make test-integration`, build tag `integration`): the DynamoDB and SQS adapters against the emulators (conditional writes under concurrency, lease takeover, TTL deletion, redelivery after a failed handler, poison messages), the Pub/Sub adapter against Google's emulator, the Lambda function through the Runtime Interface Emulator, a real Keycloak token, and a full send / deliver twice / verify flow.
 
 ## Pinned versions
 
@@ -396,7 +511,18 @@ Every dependency, tool and image is pinned to an exact version.
 | `aquasec/trivy` | 0.77.0 (pinned by digest) | Apache-2.0 |
 | `gitlab-ci-local` (in `node:24.23.0-alpine3.24`) | 4.77.1 | MIT |
 | `actions/checkout`, `actions/setup-go` | v7.0.1, v7.1.0 (pinned by commit) | MIT |
+| `quay.io/keycloak/keycloak` | 26.8.1 | Apache-2.0 |
+| `github.com/coreos/go-oidc/v3` (+ `go-jose/v4` in tests) | 3.22.0 (4.1.8) | Apache-2.0 |
+| `github.com/anthropics/anthropic-sdk-go/v2` | 2.19.0 | Apache-2.0 |
 
-## Roadmap
+## Known limits
 
-- **Security and fraud detection.** OIDC authentication of API clients (JWT validation against a JWKS endpoint), and a fraud-scoring port in front of `SendOTP` with a heuristic adapter and an optional LLM adapter.
+- **Personal demonstration project.** It has only ever run on a laptop against emulators. `infra/terraform/envs/aws` is validated but was never applied to a real account; the GitLab pipeline was validated locally but never ran on a GitLab instance.
+- **Providers are fakes.** No real SMS, WhatsApp or email provider is integrated; the `ChannelSender` port is where one would plug in.
+- **Circuit breakers and the fraud history are in memory**, per instance (per execution environment in Lambda).
+- **Only the queue is multi-cloud.** The store is DynamoDB in every configuration.
+- **The LLM scorer was never exercised against the real API** in this project; its fallback paths are tested, its judgement is not measured.
+- **`challenge` is a status code**, not a full proof-of-human flow.
+- **Keycloak runs in development mode** (HTTP, embedded database).
+- **The chaos figures are one run on one machine**, with fake providers: they show the mechanisms working, not production capacity.
+- The Lambda emulator covers the function, not the event source mapping or scaling.
