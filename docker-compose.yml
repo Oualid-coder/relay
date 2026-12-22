@@ -74,7 +74,7 @@ services:
       pubsub: { condition: service_healthy }
       keycloak: { condition: service_healthy }
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/healthz || exit 1"]
+      test: ["CMD", "api", "healthcheck"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -91,7 +91,7 @@ services:
     depends_on:
       api: { condition: service_healthy }
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8081/healthz || exit 1"]
+      test: ["CMD", "worker", "healthcheck"]
       interval: 3s
       timeout: 3s
       retries: 20

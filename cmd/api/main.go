@@ -27,6 +27,7 @@ import (
 	"relay/internal/adapters/system"
 	"relay/internal/app"
 	"relay/internal/config"
+	"relay/internal/probe"
 	"relay/internal/resilience"
 	"relay/internal/wire"
 )
@@ -42,6 +43,9 @@ func run() error {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		return err
+	}
+	if probe.Requested(os.Args) {
+		return probe.Run(context.Background(), cfg.HTTPAddr)
 	}
 	if err := cfg.RequireHashKey(); err != nil {
 		return err

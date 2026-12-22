@@ -15,6 +15,7 @@ import (
 	"relay/internal/adapters/prommetrics"
 	"relay/internal/app"
 	"relay/internal/config"
+	"relay/internal/probe"
 	"relay/internal/wire"
 )
 
@@ -29,6 +30,9 @@ func run() error {
 	cfg, err := config.Load(os.Getenv)
 	if err != nil {
 		return err
+	}
+	if probe.Requested(os.Args) {
+		return probe.Run(context.Background(), cfg.WorkerHTTPAddr)
 	}
 	log := config.NewLogger("worker", cfg.LogLevel)
 	slog.SetDefault(log)

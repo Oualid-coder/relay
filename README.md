@@ -187,6 +187,8 @@ Single table, composite primary key:
 
 **The code travels in the queue message.** The worker must know the code to send it, and the database only has a hash, so the message is the one place where the code exists in clear, for a few seconds. On real AWS the queue must use server-side encryption and a restrictive access policy. The code is never written to application logs (the fake senders log it on purpose: that *is* their delivery).
 
+**A runtime image with nothing to patch.** The binaries are static, so the image is `scratch` plus the CA certificates: no shell, no package manager, no OS package for a scanner to flag. The container health check is the binary itself (`api healthcheck`).
+
 **No error detail leaks.** Unknown, used and wrong codes all return `invalid`. Internal errors are logged with their cause and returned as an opaque `INTERNAL`. Phone numbers are masked in application logs.
 
 **REST without proto annotations.** The HTTP mapping lives in a gateway configuration file next to the proto, so the contract has no third-party proto dependency.
@@ -498,7 +500,7 @@ Every dependency, tool and image is pinned to an exact version.
 | `amazon/dynamodb-local` | 3.3.2 | AWS DynamoDB Local licence agreement |
 | `softwaremill/elasticmq-native` | 1.7.1 | Apache-2.0 |
 | `golang` (build image) | 1.26.11-alpine3.24 | BSD-3-Clause |
-| `alpine` (runtime image) | 3.24.4 | MIT and others |
+| runtime image | `scratch` + the CA certificates of the build image | - |
 | `cloud.google.com/go/pubsub/v2` | 2.9.0 | Apache-2.0 |
 | `github.com/aws/aws-lambda-go` | 1.55.1 | Apache-2.0 |
 | `gcr.io/google.com/cloudsdktool/google-cloud-cli` (Pub/Sub emulator) | 594.0.1-emulators | Apache-2.0 (SDK), Google Cloud terms |
