@@ -499,7 +499,7 @@ Every dependency, tool and image is pinned to an exact version.
 | `grafana/grafana` | 13.3.2 | AGPL-3.0 (used unmodified, as a tool) |
 | `amazon/dynamodb-local` | 3.3.2 | AWS DynamoDB Local licence agreement |
 | `softwaremill/elasticmq-native` | 1.7.1 | Apache-2.0 |
-| `golang` (build image) | 1.26.11-alpine3.24, which fetches the `go.mod` toolchain | BSD-3-Clause |
+| `golang` (build image) | 1.26.12-alpine3.24 | BSD-3-Clause |
 | runtime image | `scratch` + the CA certificates of the build image | - |
 | `cloud.google.com/go/pubsub/v2` | 2.9.0 | Apache-2.0 |
 | `github.com/aws/aws-lambda-go` | 1.55.1 | Apache-2.0 |
