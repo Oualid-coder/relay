@@ -26,5 +26,8 @@ for environment in local aws; do
 done
 
 echo "== tflint"
-docker run --rm -v "$root/infra/terraform:/workspace" -w /workspace --entrypoint /bin/sh "$TFLINT_IMAGE" -c \
+# GITHUB_TOKEN is passed through only when the caller has one: tflint then
+# downloads its plugins with an authenticated request, which avoids the low
+# anonymous rate limit of the GitHub API on shared CI runners.
+docker run --rm -e GITHUB_TOKEN -v "$root/infra/terraform:/workspace" -w /workspace --entrypoint /bin/sh "$TFLINT_IMAGE" -c \
   'tflint --init --config /workspace/.tflint.hcl >/dev/null && tflint --recursive --config /workspace/.tflint.hcl && echo "tflint: no issue"'
