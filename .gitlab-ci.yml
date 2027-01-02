@@ -9,9 +9,7 @@ stages:
   - terraform-validate
 
 variables:
-  GO_IMAGE: golang:1.26.11-bookworm
-  # The image pins GOTOOLCHAIN=local; auto lets the toolchain line of go.mod decide.
-  GOTOOLCHAIN: auto
+  GO_IMAGE: golang:1.26.12-bookworm
   DOCKER_VERSION: "27.3.1"
   TERRAFORM_IMAGE: hashicorp/terraform:1.17.3
   TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0
